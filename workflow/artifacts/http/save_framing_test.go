@@ -17,7 +17,8 @@ import (
 
 // TestSaveRequestFraming pins how Save frames the PUT of a file: the method,
 // the body the server receives, and whether the length is declared or the
-// body is sent chunked. Today every file is sent chunked, an empty one too.
+// body is sent chunked. The length is always declared, 0 for an empty file,
+// because pre-signed S3 PUT URLs refuse chunked uploads.
 func TestSaveRequestFraming(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -25,8 +26,8 @@ func TestSaveRequestFraming(t *testing.T) {
 		contentLength    int64
 		transferEncoding []string
 	}{
-		{"NonEmpty", "temporary file's content", -1, []string{"chunked"}},
-		{"Empty", "", -1, []string{"chunked"}},
+		{"NonEmpty", "temporary file's content", 24, nil},
+		{"Empty", "", 0, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
