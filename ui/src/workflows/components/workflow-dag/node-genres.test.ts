@@ -5,6 +5,7 @@ describe('genres', () => {
     // by default. A node whose type is not listed is always hidden.
     test('lists every node type the graph shows, and the default for each', () => {
         expect(genres).toEqual({
+            Actor: true,
             Artifact: true,
             Collapsed: true,
             Container: true,
