@@ -1352,6 +1352,7 @@ func TestPodLogsActorNoticeOffloaded(t *testing.T) {
 	ctx := logging.TestContext(t.Context())
 	wf := &v1alpha1.Workflow{
 		ObjectMeta: metav1.ObjectMeta{Name: "wf", Namespace: "workflows", UID: "my-uid"},
+		Spec:       v1alpha1.WorkflowSpec{Templates: []v1alpha1.Template{{Name: "make", Actor: &v1alpha1.ActorTemplate{}}}},
 		Status:     v1alpha1.WorkflowStatus{Phase: v1alpha1.WorkflowRunning, OffloadNodeStatusVersion: "my-version"},
 	}
 	offloadNodeStatusRepo := &mocks.OffloadNodeStatusRepo{}

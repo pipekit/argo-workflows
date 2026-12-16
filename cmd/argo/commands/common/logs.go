@@ -119,20 +119,10 @@ func pooledLogNotes(wf *wfv1.Workflow, podName, container string) []string {
 	slices.SortFunc(nodes, func(a, b wfv1.NodeStatus) int {
 		return cmp.Or(a.StartedAt.Compare(b.StartedAt.Time), cmp.Compare(a.ID, b.ID))
 	})
-	artifactName := container + wfv1.LogsSuffix
 	notes := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		name, _ := util.PooledTaskPodName(node.PooledTask, node.Fulfilled())
-		var where string
-		switch {
-		case node.Outputs.GetArtifactByName(artifactName) != nil:
-			where = fmt.Sprintf("fetch its archived logs with `argo cp -n %s %s . --node-id %s --artifact-name %s`", wf.Namespace, wf.Name, node.ID, artifactName)
-		case !node.Fulfilled():
-			where = "its logs are archived when it finishes, if log archiving is enabled"
-		default:
-			where = "it has no archived logs"
-		}
-		notes = append(notes, fmt.Sprintf("%s: %s is a pooled task with no live logs; %s", name, node.DisplayName, where))
+		notes = append(notes, fmt.Sprintf("%s: %s is a pooled task with no live logs; %s", name, node.DisplayName, util.ArchivedLogsHint(wf, node, container)))
 	}
 	return notes
 }

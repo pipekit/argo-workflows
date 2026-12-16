@@ -36,20 +36,10 @@ func actorLogNotices(wf *wfv1.Workflow, podName string) (notices []*workflowpkg.
 	slices.SortFunc(nodes, func(a, b wfv1.NodeStatus) int {
 		return cmp.Or(a.StartedAt.Compare(b.StartedAt.Time), cmp.Compare(a.ID, b.ID))
 	})
-	artifactName := common.MainContainerName + wfv1.LogsSuffix
 	for _, node := range nodes {
-		var where string
-		switch {
-		case node.Outputs.GetArtifactByName(artifactName) != nil:
-			where = fmt.Sprintf("fetch its archived logs with `argo cp -n %s %s . --node-id %s --artifact-name %s`", wf.Namespace, wf.Name, node.ID, artifactName)
-		case !node.Fulfilled():
-			where = "its logs are archived when it finishes, if log archiving is enabled"
-		default:
-			where = "it has no archived logs"
-		}
 		notices = append(notices, &workflowpkg.LogEntry{
 			PodName: actorNodePodName(wf, node, version),
-			Content: fmt.Sprintf("logs of actor step %q are not available live: actor steps run in no pod; %s", node.DisplayName, where),
+			Content: fmt.Sprintf("logs of actor step %q are not available live: actor steps run in no pod; %s", node.DisplayName, util.ArchivedLogsHint(wf, node, common.MainContainerName)),
 		})
 	}
 	return notices, podName != "" && len(notices) > 0
@@ -58,4 +48,21 @@ func actorLogNotices(wf *wfv1.Workflow, podName string) (notices []*workflowpkg.
 // actorNodePodName returns the name a pod of node would have.
 func actorNodePodName(wf *wfv1.Workflow, node wfv1.NodeStatus, version util.PodNameVersion) string {
 	return util.GeneratePodName(wf.Name, node.Name, util.GetTemplateFromNode(node), node.ID, version)
+}
+
+// mayHaveActorSteps reports whether wf has an actor template. Unlike its
+// nodes, its templates are never compressed or offloaded, and unlike
+// status.actors, they outlive the actors.
+func mayHaveActorSteps(wf *wfv1.Workflow) bool {
+	for _, tmpl := range wf.GetExecSpec().Templates {
+		if util.HoldsActorTemplate(&tmpl) {
+			return true
+		}
+	}
+	for _, tmpl := range wf.Status.StoredTemplates {
+		if util.HoldsActorTemplate(&tmpl) {
+			return true
+		}
+	}
+	return false
 }

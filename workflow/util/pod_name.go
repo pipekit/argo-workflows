@@ -112,6 +112,20 @@ const (
 	PooledTaskReleased  = "released"
 )
 
+// ArchivedLogsHint says where to find the archived logs of container of node,
+// whose logs the log stream can't show.
+func ArchivedLogsHint(wf *v1alpha1.Workflow, node v1alpha1.NodeStatus, container string) string {
+	artifactName := container + v1alpha1.LogsSuffix
+	switch {
+	case node.Outputs.GetArtifactByName(artifactName) != nil:
+		return fmt.Sprintf("fetch its archived logs with `argo cp -n %s %s . --node-id %s --artifact-name %s`", wf.Namespace, wf.Name, node.ID, artifactName)
+	case !node.Fulfilled():
+		return "its logs are archived when it finishes, if log archiving is enabled"
+	default:
+		return "it has no archived logs"
+	}
+}
+
 // PooledTaskPodName returns the name a pooled node shows where a pod node shows
 // its pod name: the claiming worker pod once a worker has claimed the task,
 // otherwise the task's `{{node.taskName}}` with a marker saying why no worker

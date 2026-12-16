@@ -75,8 +75,12 @@ func WorkflowLogs(ctx context.Context, wfClient versioned.Interface, kubeClient 
 	// of showing an empty stream. A pod selector picks pods by label, which
 	// an actor step has none of.
 	if req.GetSelector() == "" {
-		if hydrateErr := hydrator.Hydrate(ctx, wf); hydrateErr != nil {
-			logging.RequireLoggerFromContext(ctx).WithError(hydrateErr).Debug(ctx, "Could not hydrate the workflow's nodes for actor log notices")
+		// Hydrating may read the database, so only do it for a workflow that
+		// may have actor steps.
+		if mayHaveActorSteps(wf) {
+			if hydrateErr := hydrator.Hydrate(ctx, wf); hydrateErr != nil {
+				logging.RequireLoggerFromContext(ctx).WithError(hydrateErr).Debug(ctx, "Could not hydrate the workflow's nodes for actor log notices")
+			}
 		}
 		notices, actorsOnly := actorLogNotices(wf, req.GetPodName())
 		for _, notice := range notices {

@@ -1,6 +1,7 @@
 package logs
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	wffake "github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned/fake"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
+	"github.com/argoproj/argo-workflows/v4/workflow/hydrator"
 	hydratorfake "github.com/argoproj/argo-workflows/v4/workflow/hydrator/fake"
 )
 
@@ -123,6 +125,46 @@ func TestWorkflowLogsActorNotice(t *testing.T) {
 			req := &workflowpkg.WorkflowLogRequest{Name: "wf", Namespace: "ns", PodName: tt.podName, Selector: tt.selector}
 			require.NoError(t, WorkflowLogs(ctx, wfClient, kubeClient, hydratorfake.Noop, req, sender))
 			assert.Equal(t, tt.want, sender.entries)
+		})
+	}
+}
+
+// countingHydrator counts the hydrations, each of which reads the database
+// when the node status is offloaded.
+type countingHydrator struct {
+	hydrator.Interface
+	hydrations int
+}
+
+func (h *countingHydrator) Hydrate(context.Context, *wfv1.Workflow) error {
+	h.hydrations++
+	return nil
+}
+
+// Only a workflow that may have actor steps is hydrated to look for them.
+func TestWorkflowLogsHydratesOnlyForActors(t *testing.T) {
+	actor := wfv1.Template{Name: "make", Actor: &wfv1.ActorTemplate{}}
+	inlineStep := wfv1.Template{Steps: []wfv1.ParallelSteps{{Steps: []wfv1.WorkflowStep{{Name: "a", Inline: &actor}}}}}
+	inlineTask := wfv1.Template{DAG: &wfv1.DAGTemplate{Tasks: []wfv1.DAGTask{{Name: "a", Inline: &inlineStep}}}}
+	pod := wfv1.Template{Container: &corev1.Container{Image: "busybox"}}
+	for _, tt := range []struct {
+		name string
+		spec wfv1.WorkflowSpec
+		stat wfv1.WorkflowStatus
+		want int
+	}{
+		{name: "no actors", spec: wfv1.WorkflowSpec{Templates: []wfv1.Template{pod}}, stat: wfv1.WorkflowStatus{StoredTemplates: map[string]wfv1.Template{"t": pod}}},
+		{name: "actor template", spec: wfv1.WorkflowSpec{Templates: []wfv1.Template{pod, actor}}, want: 1},
+		{name: "inline actor template", spec: wfv1.WorkflowSpec{Templates: []wfv1.Template{inlineTask}}, want: 1},
+		{name: "templateRef", stat: wfv1.WorkflowStatus{StoredTemplates: map[string]wfv1.Template{"t": actor}}, want: 1},
+		{name: "workflowTemplateRef", stat: wfv1.WorkflowStatus{StoredWorkflowSpec: &wfv1.WorkflowSpec{Templates: []wfv1.Template{actor}}}, want: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.stat.OffloadNodeStatusVersion = "v"
+			wf := &wfv1.Workflow{ObjectMeta: metav1.ObjectMeta{Name: "wf", Namespace: "ns"}, Spec: tt.spec, Status: tt.stat}
+			h := &countingHydrator{}
+			require.NoError(t, WorkflowLogs(logging.TestContext(t.Context()), wffake.NewSimpleClientset(wf), kubefake.NewClientset(), h, &workflowpkg.WorkflowLogRequest{Name: "wf", Namespace: "ns"}, &recordingSender{}))
+			assert.Equal(t, tt.want, h.hydrations)
 		})
 	}
 }
