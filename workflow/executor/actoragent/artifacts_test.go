@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +24,7 @@ import (
 func s3Keys() *apiv1.Secret {
 	return &apiv1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "s3-keys", Namespace: testNamespace},
-		Data:       map[string][]byte{"access": []byte("AKIDEXAMPLE"), "secret": []byte("wJalrXUtnFEMI")},
+		Data:       map[string][]byte{"access": []byte("AKIDEXAMPLE"), "secret": []byte("wJalrXUtnFEMI"), "empty": []byte("\n")},
 	}
 }
 
@@ -128,6 +129,31 @@ func TestPrepareSecureEndpoint(t *testing.T) {
 	assert.Contains(t, in.Query().Get("X-Amz-Credential"), "/eu-west-1/s3/")
 }
 
+// TestPrepareAddressing checks that a URL names the bucket where the
+// actor's egress rule expects it, whatever S3 clients detect for the
+// endpoint, and that keys are used without the white space around them.
+func TestPrepareAddressing(t *testing.T) {
+	ctx := logging.TestContext(t.Context())
+	keys := s3Keys()
+	keys.Data["access"], keys.Data["secret"] = []byte(" AKIDEXAMPLE\n"), []byte("wJalrXUtnFEMI\n")
+	keys.Data["token"] = []byte("my-token\n")
+	for style, want := range map[string]string{
+		"":               "https://s3.eu-west-1.amazonaws.com/my-bucket/data/in.tgz",
+		"path":           "https://s3.eu-west-1.amazonaws.com/my-bucket/data/in.tgz",
+		"virtual-hosted": "https://my-bucket.s3.eu-west-1.amazonaws.com/data/in.tgz",
+	} {
+		bucket := s3Bucket("s3.eu-west-1.amazonaws.com", "eu-west-1", false)
+		bucket.AddressingStyle, bucket.SessionTokenSecret = style, keyRef("token")
+		tmpl := artifactTemplate(bucket)
+		require.NoError(t, newSigner(keys).prepare(ctx, &tmpl, time.Hour, time.Hour))
+		in := parseURL(t, tmpl.Inputs.Artifacts[0])
+		assert.True(t, strings.HasPrefix(in.Query().Get("X-Amz-Credential"), "AKIDEXAMPLE/"))
+		assert.Equal(t, "my-token", in.Query().Get("X-Amz-Security-Token"))
+		in.RawQuery = ""
+		assert.Equal(t, want, in.String(), "addressingStyle %q", style)
+	}
+}
+
 func TestURLLifetime(t *testing.T) {
 	a := newSigner()
 	now := a.now()
@@ -169,7 +195,9 @@ func TestPrepareRefuses(t *testing.T) {
 		}, `artifact "in": its URL is signed for s3.us-east-1.amazonaws.com:80, not the endpoint's s3.xx-test-1.amazonaws.com:80`},
 		{"AWS endpoint with a port", func(t *wfv1.Template) { t.ArchiveLocation.S3.Endpoint = "s3.us-east-1.amazonaws.com:8443" },
 			`artifact "in": its URL is signed for s3.us-east-1.amazonaws.com:80, not the endpoint's s3.us-east-1.amazonaws.com:8443`},
-		{"missing Secret", func(t *wfv1.Template) { t.ArchiveLocation.S3.AccessKeySecret = keyRef("nope") }, `artifact "in": failed to read the S3 access key`},
+		{"missing Secret", func(t *wfv1.Template) { t.ArchiveLocation.S3.AccessKeySecret = keyRef("nope") }, `artifact "in": failed to sign its URL: failed to read key "nope" of Secret "s3-keys"`},
+		{"empty key", func(t *wfv1.Template) { t.ArchiveLocation.S3.SecretKeySecret = keyRef("empty") }, "the S3 access key or secret key is empty"},
+		{"no Secret name", func(t *wfv1.Template) { t.ArchiveLocation.S3.AccessKeySecret = &apiv1.SecretKeySelector{Key: "access"} }, errNoSecretKeys},
 		{"createBucketIfNotPresent", func(t *wfv1.Template) {
 			t.ArchiveLocation.S3.CreateBucketIfNotPresent = &wfv1.CreateS3BucketOptions{}
 		}, "createBucketIfNotPresent is not supported for actor steps: a signed URL cannot create a bucket"},

@@ -6,21 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/argoproj/argo-workflows/v4/config"
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v4/util"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors"
+	"github.com/argoproj/argo-workflows/v4/workflow/artifacts"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor"
 )
@@ -90,7 +88,7 @@ func (a *artifactSigner) urlLifetime(deadline time.Time, grace time.Duration) ti
 // fails, naming the artifact, for any other kind of artifact and any S3
 // store whose credentials aren't access keys from Secrets.
 func (a *artifactSigner) prepare(ctx context.Context, tmpl *wfv1.Template, lifetime, uploadLifetime time.Duration) error {
-	keys := secretCache{}
+	secrets := secretReader{a, map[string]string{}}
 	for i := range tmpl.Inputs.Artifacts {
 		art := &tmpl.Inputs.Artifacts[i]
 		if art.Raw != nil {
@@ -103,7 +101,7 @@ func (a *artifactSigner) prepare(ctx context.Context, tmpl *wfv1.Template, lifet
 		if loc == nil {
 			continue
 		}
-		u, err := a.sign(ctx, keys, art.Name, loc, lifetime, false)
+		u, err := a.sign(ctx, secrets, art.Name, loc, lifetime, false)
 		if err != nil {
 			return err
 		}
@@ -122,7 +120,7 @@ func (a *artifactSigner) prepare(ctx context.Context, tmpl *wfv1.Template, lifet
 		if err = driverLoc.Relocate(tmpl.ArchiveLocation); err != nil {
 			return fmt.Errorf("output artifact %q: %w", art.Name, err)
 		}
-		u, err := a.sign(ctx, keys, art.Name, driverLoc, uploadLifetime, true)
+		u, err := a.sign(ctx, secrets, art.Name, driverLoc, uploadLifetime, true)
 		if err != nil {
 			return err
 		}
@@ -139,7 +137,7 @@ func (a *artifactSigner) prepare(ctx context.Context, tmpl *wfv1.Template, lifet
 	if err = loc.Relocate(tmpl.ArchiveLocation); err != nil {
 		return fmt.Errorf("main's log: %w", err)
 	}
-	u, err := a.sign(ctx, keys, logArtifactName, loc, uploadLifetime, true)
+	u, err := a.sign(ctx, secrets, logArtifactName, loc, uploadLifetime, true)
 	if err != nil {
 		return err
 	}
@@ -200,68 +198,60 @@ func outputFileName(art *wfv1.Artifact) string {
 	return art.Name + ".tgz"
 }
 
-// secretCache holds the Secret values read for one task.
-type secretCache map[string]string
+// secretReader reads the Secrets the S3 artifacts of one task name, each
+// key once.
+type secretReader struct {
+	*artifactSigner
+	values map[string]string
+}
+
+func (r secretReader) GetSecret(ctx context.Context, name, key string) (string, error) {
+	id := name + "/" + key
+	if v, ok := r.values[id]; ok {
+		return v, nil
+	}
+	data, err := util.GetSecrets(ctx, r.kube, r.namespace, name, key)
+	if err != nil {
+		return "", fmt.Errorf("failed to read key %q of Secret %q: %w", key, name, err)
+	}
+	r.values[id] = string(data)
+	return r.values[id], nil
+}
+
+func (r secretReader) GetConfigMapKey(context.Context, string, string) (string, error) {
+	return "", errors.New("an S3 artifact reads no ConfigMap")
+}
 
 // sign returns the URL of loc, which must be an S3 location reached with
 // access keys from Secrets, signed for lifetime: for a PUT if put, else a
 // GET.
-func (a *artifactSigner) sign(ctx context.Context, keys secretCache, name string, loc *wfv1.ArtifactLocation, lifetime time.Duration, put bool) (string, error) {
+func (a *artifactSigner) sign(ctx context.Context, secrets secretReader, name string, loc *wfv1.ArtifactLocation, lifetime time.Duration, put bool) (string, error) {
 	s3, err := s3Location(loc)
 	if err != nil {
 		return "", fmt.Errorf("artifact %q: %w", name, err)
 	}
-	accessKey, err := a.secret(ctx, keys, s3.AccessKeySecret.Name, s3.AccessKeySecret.Key)
-	if err != nil {
-		return "", fmt.Errorf("artifact %q: failed to read the S3 access key: %w", name, err)
-	}
-	secretKey, err := a.secret(ctx, keys, s3.SecretKeySecret.Name, s3.SecretKeySecret.Key)
-	if err != nil {
-		return "", fmt.Errorf("artifact %q: failed to read the S3 secret key: %w", name, err)
-	}
-	var sessionToken string
-	if ref := s3.SessionTokenSecret; ref != nil {
-		if sessionToken, err = a.secret(ctx, keys, ref.Name, ref.Key); err != nil {
-			return "", fmt.Errorf("artifact %q: failed to read the S3 session token: %w", name, err)
-		}
-	}
-	// The URL's host is the one the actor's egress rule admits: both come
-	// from actors.S3EndpointOf.
+	// The URL's host is the one the actor's egress rule admits, so its
+	// addressing is the rule's, not what the driver would detect.
 	endpoint := actors.S3EndpointOf(s3.S3Bucket)
-	lookup := minio.BucketLookupPath
+	s3 = s3.DeepCopy()
+	s3.AddressingStyle = "path"
 	if endpoint.VirtualHosted {
-		lookup = minio.BucketLookupDNS
+		s3.AddressingStyle = "virtual-hosted"
 	}
-	client, err := minio.New(endpoint.Endpoint, &minio.Options{
-		Creds:        credentials.NewStaticV4(strings.TrimSpace(accessKey), strings.TrimSpace(secretKey), strings.TrimSpace(sessionToken)),
-		Secure:       endpoint.Secure,
-		Region:       endpoint.Region,
-		BucketLookup: lookup,
-	})
-	if err != nil {
-		return "", fmt.Errorf("artifact %q: %w", name, err)
-	}
-	// Dual-stack would sign for s3.dualstack.<region>.amazonaws.com, a host
-	// the actor's egress rule doesn't admit.
-	client.SetS3EnableDualstack(false)
-	var u *url.URL
+	method := http.MethodGet
 	if put {
-		u, err = client.PresignedPutObject(ctx, s3.Bucket, s3.Key, lifetime)
-	} else {
-		u, err = client.PresignedGetObject(ctx, s3.Bucket, s3.Key, lifetime, nil)
+		method = http.MethodPut
 	}
+	u, err := artifacts.PresignS3(ctx, s3, secrets, method, lifetime)
 	if err != nil {
 		return "", fmt.Errorf("artifact %q: failed to sign its URL: %w", name, err)
 	}
 	// minio-go also signs for us-east-1's host a region missing from its
 	// endpoint table, which no check before signing can know, and drops the
 	// port of an AWS endpoint.
-	defaultPort := "443"
-	if !endpoint.Secure {
-		defaultPort = "80"
-	}
+	signedHost, signedPort := actors.S3Endpoint{Endpoint: u.Host, Secure: endpoint.Secure}.Host("")
 	host, port := endpoint.Host(s3.Bucket)
-	signed, admitted := net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), defaultPort)), net.JoinHostPort(host, strconv.Itoa(int(port)))
+	signed, admitted := net.JoinHostPort(signedHost, strconv.Itoa(int(signedPort))), net.JoinHostPort(host, strconv.Itoa(int(port)))
 	if signed != admitted {
 		return "", fmt.Errorf("artifact %q: its URL is signed for %s, not the endpoint's %s, so the actor could not reach it", name, signed, admitted)
 	}
@@ -276,7 +266,7 @@ func s3Location(loc *wfv1.ArtifactLocation) (*wfv1.S3Artifact, error) {
 	}
 	s3 := loc.S3
 	switch {
-	case s3.UseSDKCreds, s3.RoleARN != "", s3.AccessKeySecret == nil, s3.SecretKeySecret == nil:
+	case s3.UseSDKCreds, s3.RoleARN != "", s3.AccessKeySecret == nil, s3.AccessKeySecret.Name == "", s3.SecretKeySecret == nil:
 		return nil, errors.New(errNoSecretKeys)
 	case s3.CreateBucketIfNotPresent != nil:
 		return nil, errors.New("createBucketIfNotPresent is not supported for actor steps: a signed URL cannot create a bucket")
@@ -293,19 +283,6 @@ func s3Location(loc *wfv1.ArtifactLocation) (*wfv1.S3Artifact, error) {
 		return nil, err
 	}
 	return s3, nil
-}
-
-func (a *artifactSigner) secret(ctx context.Context, keys secretCache, name, key string) (string, error) {
-	id := name + "/" + key
-	if v, ok := keys[id]; ok {
-		return v, nil
-	}
-	data, err := util.GetSecrets(ctx, a.kube, a.namespace, name, key)
-	if err != nil {
-		return "", err
-	}
-	keys[id] = string(data)
-	return keys[id], nil
 }
 
 // restore keeps only the outputs tmpl, the task's template as the

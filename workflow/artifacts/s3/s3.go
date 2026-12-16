@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio-go/v7/pkg/sse"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-sdk-go-v2/otelaws"
 
@@ -195,6 +197,29 @@ func (s3Driver *ArtifactDriver) newClient(ctx context.Context) (Client, error) {
 	}
 
 	return NewClient(ctx, opts)
+}
+
+// Presign returns a URL that lets its holder, without credentials, send one
+// kind of request, method, for the object at key until lifetime is over. It
+// signs only with access keys: a URL signed with a role's temporary
+// credentials expires with them. The URL carries neither the driver's CA nor
+// its encryption options.
+func (s3Driver *ArtifactDriver) Presign(ctx context.Context, method, bucket, key string, lifetime time.Duration) (*url.URL, error) {
+	if strings.TrimSpace(s3Driver.AccessKey) == "" || strings.TrimSpace(s3Driver.SecretKey) == "" {
+		return nil, errors.New("the S3 access key or secret key is empty")
+	}
+	if err := s3utils.CheckValidObjectName(key); err != nil {
+		return nil, err
+	}
+	client, err := s3Driver.newClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	minioClient := client.(*s3client).minioClient
+	// Dual-stack would sign for s3.dualstack.<region>.amazonaws.com, in place
+	// of the endpoint's host.
+	minioClient.SetS3EnableDualstack(false)
+	return minioClient.Presign(ctx, method, bucket, key, lifetime, nil)
 }
 
 // Load downloads artifacts from S3 compliant storage

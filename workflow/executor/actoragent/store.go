@@ -156,7 +156,9 @@ func completed(result *wfv1.WorkflowTaskResult) bool {
 }
 
 // annotationHandedOut is, on a task's result, the handedOut record of who
-// argo-agent handed the task to. Only argo-agent reads and writes it.
+// argo-agent handed the task to. Only argo-agent writes it or reads what it
+// holds; the workflow controller tells an actor step's result by its presence
+// (annotationActorTask), so every result has it.
 const annotationHandedOut = workflow.WorkflowFullName + "/actor-task"
 
 // maxHandedOutBytes bounds the record: the API server takes at most 256 KiB
