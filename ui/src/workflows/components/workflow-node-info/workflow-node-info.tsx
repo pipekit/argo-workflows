@@ -239,7 +239,7 @@ function WorkflowNodeSummary(props: Props) {
                         RETRY NODE
                     </Button>
                 )}{' '}
-                {(props.node.type === 'Pod' || props.node.type === 'Actor') && props.onShowContainerLogs && hasLogs && (
+                {models.isExecutorNode(props.node) && props.onShowContainerLogs && hasLogs && (
                     <Button onClick={() => showLogs()} icon='bars'>
                         {hasOnlyArchivedLogs(props.node) ? 'ARCHIVED LOGS' : 'LOGS'}
                     </Button>

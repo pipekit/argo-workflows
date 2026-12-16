@@ -3,7 +3,7 @@ import * as React from 'react';
 import {nodeArtifacts} from '../../../shared/artifacts';
 import {GraphPanel} from '../../../shared/components/graph/graph-panel';
 import {Graph} from '../../../shared/components/graph/types';
-import {ArtifactRepositoryRefStatus, NODE_PHASE, NodeStatus} from '../../../shared/models';
+import {ArtifactRepositoryRefStatus, isExecutorNode, NODE_PHASE, NodeStatus} from '../../../shared/models';
 import {shortNodeName} from '../../utils';
 import {genres} from './genres';
 import {getCollapsedNodeName, getMessage, getNodeParent, isCollapsedNode} from './graph/collapsible-node';
@@ -324,18 +324,9 @@ export class WorkflowDag extends React.Component<WorkflowDagProps, WorkflowDagRe
         if (node === null || node === undefined) {
             return [];
         }
-        if (node?.type === 'Pod' || node?.type === 'Actor' || node?.type === 'Skipped') {
+        if (isExecutorNode(node) || node.type === 'Skipped') {
             return [node.id];
         }
-        let outbound = Array<string>();
-        for (const outboundNodeID of node.outboundNodes || []) {
-            const outNode = this.getNode(outboundNodeID);
-            if (outNode?.type === 'Pod' || outNode?.type === 'Actor') {
-                outbound.push(outboundNodeID);
-            } else {
-                outbound = outbound.concat(this.getOutboundNodes(outboundNodeID));
-            }
-        }
-        return outbound;
+        return (node.outboundNodes || []).flatMap(id => this.getOutboundNodes(id));
     }
 }

@@ -591,6 +591,11 @@ export function isArchivedWorkflow(wf?: Workflow): boolean {
 
 export type NodeType = 'Pod' | 'Container' | 'Steps' | 'StepGroup' | 'DAG' | 'Retry' | 'Skipped' | 'TaskGroup' | 'Suspend' | 'Actor';
 
+// isExecutorNode is whether a node is a step that the executor runs, in a pod or in an actor
+export function isExecutorNode(node: NodeStatus): boolean {
+    return node.type === 'Pod' || node.type === 'Actor';
+}
+
 export interface NodeStatus {
     /**
      * ID is a unique identifier of a node within the worklow

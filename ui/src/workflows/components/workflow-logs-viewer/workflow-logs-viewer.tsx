@@ -107,7 +107,7 @@ export function WorkflowLogsViewer({workflow, initialNodeId, initialPodName, con
     const podNamesToNodeIDs = new Map<string, string>();
     const podNames = [{value: '', label: 'All'}].concat(
         Object.values(workflow.status.nodes || {})
-            .filter(x => x.type === 'Pod' || x.type === 'Actor')
+            .filter(models.isExecutorNode)
             .map(targetNode => {
                 const {name, id, displayName} = targetNode;
                 const targetPodName = getPodName(workflow, targetNode);
