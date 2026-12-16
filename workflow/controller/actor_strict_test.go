@@ -146,3 +146,47 @@ spec:
 		assert.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase, h.stored().Status.Message)
 	})
 }
+
+// A workflow held back by the controller's parallelism is validated when it
+// is made Pending, and not again once it is admitted, so its actor templates
+// are decoded strictly then too.
+func TestActorStrictDecodePostponedWorkflow(t *testing.T) {
+	ctx := logging.TestContext(t.Context())
+	cancel, controller := newController(ctx, func(c *WorkflowController) {
+		c.Config.Parallelism = 1
+		c.validateOpts.ActorRuntime = &validate.ActorRuntimeInfo{Configured: true, AnyNamespace: func(string) validate.ActorNamespaceLimits { return validate.ActorNamespaceLimits{} }}
+	})
+	defer cancel()
+	controller.throttler.Add("default/other", 0, time.Now())
+	require.True(t, controller.throttler.Admit("default/other"))
+	wf := wfv1.MustUnmarshalWorkflow(`
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: strict
+  namespace: default
+spec:
+  entrypoint: main
+  templates:
+  - name: main
+    actor:
+      image: ` + actorImage + `
+      command: [true]
+`)
+	_, err := controller.wfclientset.ArgoprojV1alpha1().Workflows(wf.Namespace).Create(ctx, wf, metav1.CreateOptions{})
+	require.NoError(t, err)
+	gvr := wfv1.SchemeGroupVersion.WithResource(workflow.WorkflowPlural)
+	_, err = controller.dynamicInterface.Resource(gvr).Namespace(wf.Namespace).Create(ctx, withUnknownActorField(t, wf), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	var stored *wfv1.Workflow
+	require.Eventually(t, func() bool {
+		// The queue also has the workflow admitted first, which isn't stored.
+		require.True(t, controller.processNextItem(ctx))
+		stored, err = controller.wfclientset.ArgoprojV1alpha1().Workflows(wf.Namespace).Get(ctx, wf.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return stored.Status.Phase != wfv1.WorkflowUnknown
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, wfv1.WorkflowFailed, stored.Status.Phase, stored.Status.Message)
+	assert.Contains(t, stored.Status.Message, `unknown field "order"`)
+}

@@ -1170,6 +1170,13 @@ func (wfc *WorkflowController) processNextItem(ctx context.Context) bool {
 	pendingActions := wfc.pendingActionsForKey(key)
 	terminating := wf.EffectiveShutdown() == wfv1.ShutdownStrategyTerminate || hasPendingTerminate(pendingActions, wf.UID)
 
+	// The one-time validation (setExecWorkflow) runs at the first reconcile, whether the
+	// workflow is then postponed or admitted, so both contexts below get this.
+	var actorDecodeErr error
+	if wf.Status.Phase == wfv1.WorkflowUnknown {
+		actorDecodeErr = validate.StrictActorTemplates(un.Object)
+	}
+
 	// A Running workflow must never be postponed, even if the throttler no longer admits
 	// it (e.g. it was removed when an archive attempt failed mid-flight): skipping
 	// reconciliation would orphan its pods (#14123).
@@ -1184,6 +1191,7 @@ func (wfc *WorkflowController) processNextItem(ctx context.Context) bool {
 			// the same queue key as operate() and therefore serialized with it. Nothing else
 			// runs, so no pods are created for the postponed workflow.
 			woc := newWorkflowOperationCtx(ctx, wf, wfc)
+			woc.actorDecodeErr = actorDecodeErr
 			ctx = logging.WithLogger(ctx, woc.log)
 			// Hydrate as the admitted path does: a retried workflow keeps its nodes, which may be
 			// offloaded, and persisting an unhydrated workflow after a conflict would drop them.
@@ -1219,10 +1227,8 @@ func (wfc *WorkflowController) processNextItem(ctx context.Context) bool {
 	}
 
 	woc := newWorkflowOperationCtx(ctx, wf, wfc)
+	woc.actorDecodeErr = actorDecodeErr
 	ctx = logging.WithLogger(ctx, woc.log)
-	if wf.Status.Phase == wfv1.WorkflowUnknown {
-		woc.actorDecodeErr = validate.StrictActorTemplates(un.Object)
-	}
 
 	// make sure this is removed from the throttler is complete
 	defer func() {
