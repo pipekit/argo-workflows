@@ -185,7 +185,7 @@ func (woc *wfOperationCtx) createAgentPod(ctx context.Context) (*apiv1.Pod, erro
 		return pod, nil
 	}
 
-	if woc.actorAgent == nil && woc.anyTemplate(isActorTemplate) {
+	if woc.actorAgent == nil && woc.anyTemplate(util.HoldsActorTemplate) {
 		// The agent pod of a workflow with actor templates serves actors
 		// from creation, as the pod fields that make it reachable cannot
 		// change. Without a runtime, or a mapped namespace, its actor steps

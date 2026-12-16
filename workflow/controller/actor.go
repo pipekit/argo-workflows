@@ -682,7 +682,7 @@ func (woc *wfOperationCtx) startActorStep(ctx context.Context, node *wfv1.NodeSt
 	if pod, podErr := woc.controller.PodController.GetPod(woc.wf.Namespace, woc.getAgentPodName()); podErr == nil && pod != nil && !agentServesActors(pod) {
 		// It is replaced only once Failed, so a running one would keep
 		// serving the HTTP and plugin tasks it has.
-		return woc.errorActorNode(ctx, node, "the workflow's argo-agent was created while actor templates were not available, so it does not serve actors; use argo resubmit to run the workflow again"), nil
+		return woc.errorActorNode(ctx, node, "the workflow's argo-agent does not serve actors: when an HTTP or plugin step created it, actor templates were not available in the namespace, or the workflow reached this actor template only through a hook's templateRef or a templateRef with a variable in it"), nil
 	}
 	req, refusal := woc.actorStartRequest(rec, a, tmpl, info)
 	if refusal != "" {
