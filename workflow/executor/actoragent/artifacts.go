@@ -53,7 +53,7 @@ const (
 	logArtifactName = common.MainContainerName + wfv1.LogsSuffix
 	// errNoSecretKeys refuses an S3 store whose credentials aren't access
 	// keys from Secrets: argo-agent couldn't sign with them.
-	errNoSecretKeys = "actor steps need S3 access keys from a Secret; IRSA, workload identity and useSDKCreds are not implemented yet"
+	errNoSecretKeys = "actor steps need S3 access keys from a Secret; IRSA, workload identity and useSDKCreds are not supported: a URL signed with their temporary credentials can expire before the step ends"
 )
 
 // signedURLPattern matches a URL that carries an S3 signature, up to its
@@ -112,7 +112,7 @@ func (a *artifactSigner) prepare(ctx context.Context, tmpl *wfv1.Template, lifet
 	for i := range tmpl.Outputs.Artifacts {
 		art := &tmpl.Outputs.Artifacts[i]
 		if art.GetArchive().None != nil {
-			return fmt.Errorf("output artifact %q: archive: none is not implemented yet for actor steps: a signed URL carries a single object", art.Name)
+			return fmt.Errorf("output artifact %q: archive: none is not supported for actor steps: a signed URL carries a single object", art.Name)
 		}
 		loc, err := outputLocation(tmpl, art)
 		if err != nil {
@@ -272,18 +272,18 @@ func (a *artifactSigner) sign(ctx context.Context, keys secretCache, name string
 // sign: in a bucket at an endpoint, reached with access keys from Secrets.
 func s3Location(loc *wfv1.ArtifactLocation) (*wfv1.S3Artifact, error) {
 	if loc.S3 == nil {
-		return nil, fmt.Errorf("actor steps load and save only S3 artifacts; %s artifacts are not implemented yet", cmp.Or(loc.Kind(), "these"))
+		return nil, fmt.Errorf("actor steps load and save only S3 artifacts; %s artifacts are not supported", cmp.Or(loc.Kind(), "these"))
 	}
 	s3 := loc.S3
 	switch {
 	case s3.UseSDKCreds, s3.RoleARN != "", s3.AccessKeySecret == nil, s3.SecretKeySecret == nil:
 		return nil, errors.New(errNoSecretKeys)
 	case s3.CreateBucketIfNotPresent != nil:
-		return nil, errors.New("createBucketIfNotPresent is not implemented yet for actor steps: a signed URL cannot create a bucket")
+		return nil, errors.New("createBucketIfNotPresent is not supported for actor steps: a signed URL cannot create a bucket")
 	case s3.CASecret != nil:
-		return nil, errors.New("caSecret is not implemented yet for actor steps: the actor verifies the S3 endpoint against its own roots")
+		return nil, errors.New("caSecret is not supported for actor steps: the actor verifies the S3 endpoint against its own roots")
 	case s3.EncryptionOptions != nil && (s3.EncryptionOptions.EnableEncryption || s3.EncryptionOptions.KmsKeyId != "" || s3.EncryptionOptions.ServerSideCustomerKeySecret != nil):
-		return nil, errors.New("S3 encryptionOptions are not implemented yet for actor steps")
+		return nil, errors.New("S3 encryptionOptions are not supported for actor steps: they need request headers that a signed URL does not carry")
 	case s3.Endpoint == "":
 		return nil, errors.New(actors.NoS3Endpoint)
 	case s3.Bucket == "":

@@ -131,7 +131,7 @@ func assertBadRequest(t *testing.T, err error, message string) {
 	assert.Equal(t, errors.CodeBadRequest, argoErr.Code())
 }
 
-const rerunRefusal = `re-running actor step "build" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`
+const rerunRefusal = `re-running actor step "build" with actor.key or actor.forkFrom is not supported. Use argo resubmit to run the workflow again`
 
 func TestFormulateRetryWorkflowActor(t *testing.T) {
 	ctx := logging.TestContext(t.Context())
@@ -169,7 +169,7 @@ func TestFormulateRetryWorkflowActor(t *testing.T) {
 	t.Run("restarting a succeeded keyed actor step", func(t *testing.T) {
 		wf := actorWorkflow(t, wfv1.WorkflowSucceeded, wfv1.NodeSucceeded, "own")
 		_, _, err := FormulateRetryWorkflow(ctx, wf, true, "displayName=prep", nil)
-		assertBadRequest(t, err, `re-running actor step "prep" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`)
+		assertBadRequest(t, err, `re-running actor step "prep" with actor.key or actor.forkFrom is not supported. Use argo resubmit to run the workflow again`)
 	})
 
 	t.Run("template not in the workflow", func(t *testing.T) {
@@ -178,7 +178,7 @@ func TestFormulateRetryWorkflowActor(t *testing.T) {
 		prep.TemplateName = "missing"
 		wf.Status.Nodes["wf-prep"] = prep
 		_, _, err := FormulateRetryWorkflow(ctx, wf, true, "displayName=prep", nil)
-		assertBadRequest(t, err, `re-running actor step "prep" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`)
+		assertBadRequest(t, err, `re-running actor step "prep" with actor.key or actor.forkFrom is not supported. Use argo resubmit to run the workflow again`)
 	})
 
 	// An inline template has no name: it is found through the step that holds it.
@@ -228,7 +228,7 @@ func TestFormulateRetryWorkflowActor(t *testing.T) {
 			}
 			_, _, err := FormulateRetryWorkflow(ctx, wf, false, "", nil)
 			if refused {
-				assertBadRequest(t, err, `re-running actor step "wf.onExit" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`)
+				assertBadRequest(t, err, `re-running actor step "wf.onExit" with actor.key or actor.forkFrom is not supported. Use argo resubmit to run the workflow again`)
 				return
 			}
 			require.NoError(t, err)

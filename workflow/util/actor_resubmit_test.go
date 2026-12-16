@@ -246,7 +246,7 @@ func TestFormulateResubmitWorkflowMemoizedTwice(t *testing.T) {
 
 	t.Run("retry restarting the kept step", func(t *testing.T) {
 		_, _, err := FormulateRetryWorkflow(ctx, resubmitted(t, false), true, "displayName=a", nil)
-		assertBadRequest(t, err, `re-running actor step "a" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`)
+		assertBadRequest(t, err, `re-running actor step "a" with actor.key or actor.forkFrom is not supported. Use argo resubmit to run the workflow again`)
 	})
 }
 

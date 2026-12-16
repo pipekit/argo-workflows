@@ -148,19 +148,19 @@ func TestPrepareRefuses(t *testing.T) {
 	}{
 		{"GCS", func(t *wfv1.Template) {
 			t.Inputs.Artifacts[0].ArtifactLocation = wfv1.ArtifactLocation{GCS: &wfv1.GCSArtifact{GCSBucket: wfv1.GCSBucket{Bucket: "b"}, Key: "k"}}
-		}, `artifact "in": actor steps load and save only S3 artifacts; gcs artifacts are not implemented yet`},
+		}, `artifact "in": actor steps load and save only S3 artifacts; gcs artifacts are not supported`},
 		{"Git", func(t *wfv1.Template) {
 			t.Inputs.Artifacts[0].ArtifactLocation = wfv1.ArtifactLocation{Git: &wfv1.GitArtifact{Repo: "https://example.com/r.git"}}
-		}, "git artifacts are not implemented yet"},
+		}, "git artifacts are not supported"},
 		{"useSDKCreds", func(t *wfv1.Template) { t.ArchiveLocation.S3.UseSDKCreds = true }, errNoSecretKeys},
 		{"IRSA role", func(t *wfv1.Template) { t.ArchiveLocation.S3.RoleARN = "arn:aws:iam::1:role/r" }, errNoSecretKeys},
 		{"no keys", func(t *wfv1.Template) {
 			t.ArchiveLocation.S3.AccessKeySecret, t.ArchiveLocation.S3.SecretKeySecret = nil, nil
 		}, errNoSecretKeys},
-		{"caSecret", func(t *wfv1.Template) { t.ArchiveLocation.S3.CASecret = keyRef("ca") }, "caSecret is not implemented yet"},
+		{"caSecret", func(t *wfv1.Template) { t.ArchiveLocation.S3.CASecret = keyRef("ca") }, "caSecret is not supported"},
 		{"encryption", func(t *wfv1.Template) {
 			t.ArchiveLocation.S3.EncryptionOptions = &wfv1.S3EncryptionOptions{EnableEncryption: true}
-		}, "encryptionOptions are not implemented yet"},
+		}, "encryptionOptions are not supported"},
 		{"no endpoint", func(t *wfv1.Template) { t.ArchiveLocation.S3.Endpoint = "" }, `artifact "in": ` + actors.NoS3Endpoint},
 		{"global endpoint", func(t *wfv1.Template) { t.ArchiveLocation.S3.Endpoint = "s3.amazonaws.com" },
 			`artifact "in": actor steps need a regional S3 endpoint, s3.us-east-1.amazonaws.com, not s3.amazonaws.com`},
@@ -172,10 +172,10 @@ func TestPrepareRefuses(t *testing.T) {
 		{"missing Secret", func(t *wfv1.Template) { t.ArchiveLocation.S3.AccessKeySecret = keyRef("nope") }, `artifact "in": failed to read the S3 access key`},
 		{"createBucketIfNotPresent", func(t *wfv1.Template) {
 			t.ArchiveLocation.S3.CreateBucketIfNotPresent = &wfv1.CreateS3BucketOptions{}
-		}, "createBucketIfNotPresent is not implemented yet for actor steps: a signed URL cannot create a bucket"},
+		}, "createBucketIfNotPresent is not supported for actor steps: a signed URL cannot create a bucket"},
 		{"archive none", func(t *wfv1.Template) {
 			t.Outputs.Artifacts[1].Archive = &wfv1.ArchiveStrategy{None: &wfv1.NoneStrategy{}}
-		}, `output artifact "raw": archive: none is not implemented yet for actor steps: a signed URL carries a single object`},
+		}, `output artifact "raw": archive: none is not supported for actor steps: a signed URL carries a single object`},
 		{"required input not supplied", func(t *wfv1.Template) { t.Inputs.Artifacts[1].Optional = false }, `required input artifact "skipped" not supplied`},
 		{"output without a repository", func(t *wfv1.Template) {
 			t.Inputs.Artifacts = nil

@@ -136,7 +136,7 @@ func (woc *wfOperationCtx) actorArtifactRepositoryRefusal() error {
 	}
 	repo := woc.artifactRepository
 	if repo.S3 == nil {
-		return fmt.Errorf("artifact repository %q is %s; artifacts and archived logs other than s3 are not implemented yet for actor templates", woc.artifactRepositoryName(), cmp.Or(repo.ToArtifactLocation().Kind(), "not s3"))
+		return fmt.Errorf("artifact repository %q is %s; artifacts and archived logs other than s3 are not supported for actor templates", woc.artifactRepositoryName(), cmp.Or(repo.ToArtifactLocation().Kind(), "not s3"))
 	}
 	if repo.S3.Endpoint == "" {
 		return fmt.Errorf("artifact repository %q has no endpoint: %s", woc.artifactRepositoryName(), actors.NoS3Endpoint)

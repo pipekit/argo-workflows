@@ -37,7 +37,7 @@ func refuseActorExitHandlerRerun(wf *wfv1.Workflow) error {
 func refuseActorNodesRerun(wf *wfv1.Workflow, nodes []wfv1.NodeStatus) error {
 	for _, node := range nodes {
 		if usesSharedActor(wf, node) {
-			return errors.Errorf(errors.CodeBadRequest, "re-running actor step %q with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again", ActorStepName(wf.Status.Nodes, &node))
+			return errors.Errorf(errors.CodeBadRequest, "re-running actor step %q with actor.key or actor.forkFrom is not supported. Use argo resubmit to run the workflow again", ActorStepName(wf.Status.Nodes, &node))
 		}
 	}
 	return nil

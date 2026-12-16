@@ -65,7 +65,7 @@ func TestActorArtifactRepositoryNotS3(t *testing.T) {
 	h.reconcile()
 	wf := h.stored()
 	assert.Equal(t, wfv1.WorkflowError, wf.Status.Phase)
-	assert.Equal(t, `artifact repository "default" is gcs; artifacts and archived logs other than s3 are not implemented yet for actor templates`, wf.Status.Message)
+	assert.Equal(t, `artifact repository "default" is gcs; artifacts and archived logs other than s3 are not supported for actor templates`, wf.Status.Message)
 	assert.Empty(t, wf.Status.Actors, "no actor is created")
 }
 
@@ -134,7 +134,7 @@ func TestActorArchiveLogsNeedsS3Repository(t *testing.T) {
 	h.reconcile()
 	wf := h.stored()
 	assert.Equal(t, wfv1.WorkflowError, wf.Status.Phase)
-	assert.Equal(t, `artifact repository "default" is gcs; artifacts and archived logs other than s3 are not implemented yet for actor templates`, wf.Status.Message)
+	assert.Equal(t, `artifact repository "default" is gcs; artifacts and archived logs other than s3 are not supported for actor templates`, wf.Status.Message)
 }
 
 // TestActorArchiveLogs checks that an actor step archives its logs as a pod
@@ -216,7 +216,7 @@ spec:
 	h.reconcile()
 	node := h.node("out")
 	assert.Equal(t, wfv1.NodeError, node.Phase)
-	assert.Equal(t, `artifact repository "default" is gcs; artifacts and archived logs other than s3 are not implemented yet for actor templates`, node.Message)
+	assert.Equal(t, `artifact repository "default" is gcs; artifacts and archived logs other than s3 are not supported for actor templates`, node.Message)
 	assert.Empty(t, h.stored().Status.Actors, "no actor is created")
 }
 
