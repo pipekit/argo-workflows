@@ -1,0 +1,8 @@
+# Component that prepares the profile's namespace for actor steps, as an
+# administrator does for each namespace that runs them: see "Configuring Agent
+# Substrate" in docs/actor-template.md.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - argo-agents.yaml

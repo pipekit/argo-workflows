@@ -96,6 +96,58 @@ bindings:
 EOF
 ```
 
+Prepare the `argo` namespace for actor steps, with the Service through which actors reach the workflow's argo-agent and the workflow controller's permission to read it:
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: argo-agents
+  namespace: argo
+  labels:
+    workflows.argoproj.io/component: agent
+spec:
+  clusterIP: None
+  selector:
+    workflows.argoproj.io/actor-agent: "true"
+  ports:
+    - name: actors
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argo-agents
+  namespace: argo
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - argo-agents
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argo-agents
+  namespace: argo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argo-agents
+subjects:
+  - kind: ServiceAccount
+    name: argo
+    namespace: argo
+EOF
+```
+
 Give the workflow controller a token for Agent Substrate and the trust bundle of its control API:
 
 ```bash

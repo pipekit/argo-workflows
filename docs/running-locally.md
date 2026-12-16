@@ -226,7 +226,7 @@ It creates the cluster from `hack/substrate/k3d.yaml`, because Agent Substrate n
 It maps the `argo` namespace to the Agent Substrate `atespace` `argo-e2e`, grants the controller's service account `editor` there, installs `kubectl ate`, and checks that an actor template snapshots.
 Running it again is safe.
 
-The `actors-substrate` profile configures actors for this installation, and gives the workflow controller Agent Substrate's CA and a token for it.
+The `actors-substrate` profile configures actors for this installation, gives the workflow controller Agent Substrate's CA and a token for it, and [prepares the `argo` namespace for actor steps](actor-template.md#configuring-agent-substrate).
 Agent Substrate pulls the executor image itself, pinned by digest, so `make start` needs the reference `make substrate-executor-image` prints; run both again after you change the executor.
 With `E2E_SUBSTRATE=true`, the tests that need the fake's controls are skipped, and the ones that need a real Agent Substrate run.
 

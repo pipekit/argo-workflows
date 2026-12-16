@@ -16,7 +16,6 @@ import (
 	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/kubectl/pkg/util/podutils"
 
 	"github.com/argoproj/argo-workflows/v4/config"
@@ -83,6 +82,9 @@ const (
 	// actorServiceCheckInterval is how long the namespace's argo-agents
 	// Service, once found, is not looked up again.
 	actorServiceCheckInterval = 5 * time.Minute
+	// actorNamespaceSetupDocs is where the administrator finds the manifest
+	// that prepares a namespace for actor steps.
+	actorNamespaceSetupDocs = "https://argo-workflows.readthedocs.io/en/latest/actor-template/#configuring-agent-substrate"
 )
 
 // ActorSettings tune how the controller runs actor steps.
@@ -918,62 +920,29 @@ func (woc *wfOperationCtx) actorAudience(info actors.AgentInfo) string {
 	return info.AudiencePrefix + string(woc.wf.UID)
 }
 
-// ensureActorAgentService makes sure the namespace has the headless Service
-// argo-agents, through which actors reach argo-agent, and creates it if it
-// does not. It returns the node message if the controller may not create
-// it. A Service found is not looked up again for actorServiceCheckInterval.
-// An existing Service is used as it is, so one made by an administrator is
-// never changed; the controller never deletes it, as every workflow in the
-// namespace shares it.
+// ensureActorAgentService checks that the namespace has the headless Service
+// argo-agents, through which actors reach argo-agent, and returns the node
+// message if it has none or the controller may not read it. The namespace's
+// administrator creates it, with the permission to read it, so the controller
+// needs no permission on Services elsewhere. A Service found is not looked up
+// again for actorServiceCheckInterval.
 func (woc *wfOperationCtx) ensureActorAgentService(ctx context.Context) (string, error) {
 	h := &woc.controller.actorRuntime
 	now := time.Now()
 	if h.serviceFound(woc.wf.Namespace, now) {
 		return "", nil
 	}
-	services := woc.controller.kubeclientset.CoreV1().Services(woc.wf.Namespace)
-	_, err := services.Get(ctx, actors.AgentService, metav1.GetOptions{})
-	if apierr.IsNotFound(err) {
-		_, err = services.Create(ctx, actorAgentService(woc.wf.Namespace), metav1.CreateOptions{})
-		if err == nil {
-			woc.log.WithField("service", actors.AgentService).Info(ctx, "Created the headless Service through which actors reach argo-agent")
-		}
-		if apierr.IsAlreadyExists(err) {
-			err = nil
-		}
-	}
+	_, err := woc.controller.kubeclientset.CoreV1().Services(woc.wf.Namespace).Get(ctx, actors.AgentService, metav1.GetOptions{})
 	switch {
+	case apierr.IsNotFound(err):
+		return fmt.Sprintf("namespace %q has no Service %s, through which actors reach argo-agent: an administrator must prepare the namespace for actor steps, see %s", woc.wf.Namespace, actors.AgentService, actorNamespaceSetupDocs), nil
 	case apierr.IsForbidden(err):
-		return fmt.Sprintf("actor steps in namespace %q need the headless Service %s, which the workflow controller may not create: %v", woc.wf.Namespace, actors.AgentService, err), nil
+		return fmt.Sprintf("the workflow controller may not read the Service %s in namespace %q: %v; an administrator must prepare the namespace for actor steps, see %s", actors.AgentService, woc.wf.Namespace, err, actorNamespaceSetupDocs), nil
 	case err != nil:
 		return "", err
 	}
 	h.setServiceFound(woc.wf.Namespace, now)
 	return "", nil
-}
-
-// actorAgentService is the headless Service argo-agents. It selects the
-// namespace's argo-agent pods that serve actors and gives each its own DNS
-// name, <agent key>.argo-agents.<namespace>.svc, from the hostname and
-// subdomain the controller sets on the pod.
-func actorAgentService(namespace string) *apiv1.Service {
-	return &apiv1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      actors.AgentService,
-			Namespace: namespace,
-			Labels:    map[string]string{common.LabelKeyComponent: "agent"},
-		},
-		Spec: apiv1.ServiceSpec{
-			ClusterIP: apiv1.ClusterIPNone,
-			Selector:  map[string]string{common.LabelKeyActorAgent: "true"},
-			Ports: []apiv1.ServicePort{{
-				Name:       "actors",
-				Port:       actors.AgentPort,
-				TargetPort: intstr.FromInt32(actors.AgentPort),
-				Protocol:   apiv1.ProtocolTCP,
-			}},
-		},
-	}
 }
 
 // agentReady reports whether the workflow's argo-agent pod is running and

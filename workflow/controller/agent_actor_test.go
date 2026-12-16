@@ -143,22 +143,24 @@ func TestAgentPodWithoutActorSteps(t *testing.T) {
 	assert.False(t, slices.ContainsFunc(pod.Spec.Volumes, func(v apiv1.Volume) bool { return v.Name == "actor-issuer-ca" }))
 }
 
-// Without the namespace's argo-agents Service, the controller creates it.
-func TestActorAgentServiceCreated(t *testing.T) {
+// Without the namespace's argo-agents Service, which the administrator
+// creates, the step errors at once and says so: the controller doesn't create
+// it.
+func TestActorAgentServiceMissing(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
 	services := h.controller.kubeclientset.CoreV1().Services("default")
 	require.NoError(t, services.Delete(h.ctx(), actors.AgentService, metav1.DeleteOptions{}))
-	assert.Equal(t, wfv1.NodeSucceeded, h.runStep("create").Phase)
-	svc, err := services.Get(h.ctx(), actors.AgentService, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, apiv1.ClusterIPNone, svc.Spec.ClusterIP)
-	assert.Equal(t, map[string]string{common.LabelKeyActorAgent: "true"}, svc.Spec.Selector, "it selects the argo-agent pods that serve actors")
-	require.Len(t, svc.Spec.Ports, 1)
-	assert.Equal(t, actors.AgentPort, svc.Spec.Ports[0].Port)
+	h.reconcile()
+	create := h.node("create")
+	assert.Equal(t, wfv1.NodeError, create.Phase)
+	assert.Contains(t, create.Message, `namespace "default" has no Service argo-agents`)
+	assert.Contains(t, create.Message, actorNamespaceSetupDocs)
+	assert.Empty(t, h.rt.Actors("default"))
+	_, err := services.Get(h.ctx(), actors.AgentService, metav1.GetOptions{})
+	assert.True(t, apierr.IsNotFound(err), "the controller creates no Service")
 }
 
-// An existing Service, for example one an administrator made, is used as it
-// is.
+// The administrator's Service is used as it is.
 func TestActorAgentServiceKept(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
 	assert.Equal(t, wfv1.NodeSucceeded, h.runStep("create").Phase)
@@ -167,18 +169,19 @@ func TestActorAgentServiceKept(t *testing.T) {
 	assert.Nil(t, svc.Spec.Selector, "the harness's Service is not changed")
 }
 
-// If the controller may not create the Service, the step errors and says so.
+// If the controller may not read the Service, the step errors at once and says
+// so, though the Service exists.
 func TestActorAgentServiceForbidden(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
-	services := h.controller.kubeclientset.CoreV1().Services("default")
-	require.NoError(t, services.Delete(h.ctx(), actors.AgentService, metav1.DeleteOptions{}))
-	h.controller.kubeclientset.(*kubefake.Clientset).PrependReactor("create", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+	h.controller.kubeclientset.(*kubefake.Clientset).PrependReactor("get", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierr.NewForbidden(apiv1.Resource("services"), actors.AgentService, errors.New("no RBAC"))
 	})
 	h.reconcile()
 	create := h.node("create")
 	assert.Equal(t, wfv1.NodeError, create.Phase)
-	assert.Contains(t, create.Message, `actor steps in namespace "default" need the headless Service argo-agents, which the workflow controller may not create`)
+	assert.Contains(t, create.Message, `the workflow controller may not read the Service argo-agents in namespace "default"`)
+	assert.Contains(t, create.Message, "no RBAC")
+	assert.Contains(t, create.Message, actorNamespaceSetupDocs)
 	assert.Empty(t, h.rt.Actors("default"))
 }
 
@@ -191,7 +194,7 @@ func TestActorAgentServiceCached(t *testing.T) {
 	require.NoError(t, services.Delete(h.ctx(), actors.AgentService, metav1.DeleteOptions{}))
 	assert.Equal(t, wfv1.NodeSucceeded, h.runStep("join").Phase)
 	_, err := services.Get(h.ctx(), actors.AgentService, metav1.GetOptions{})
-	assert.True(t, apierr.IsNotFound(err), "the Service was found a moment ago, so it is not looked up or created again")
+	assert.True(t, apierr.IsNotFound(err), "the Service was found a moment ago, so it is not looked up again")
 }
 
 // An agent pod made while actor templates were not available does not serve
