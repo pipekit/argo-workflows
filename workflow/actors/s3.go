@@ -139,14 +139,12 @@ func replacedByMinio(u url.URL) bool {
 // endpoint, whose egress rule is rule, or is nil: minio-go signs the URLs of
 // an AWS endpoint without its port, so they are for the scheme's default.
 func awsPortDropped(bucket wfv1.S3Bucket, rule EgressRule) error {
-	if !replacedByMinio(url.URL{Host: bucket.Endpoint}) {
+	u := url.URL{Host: bucket.Endpoint}
+	if !replacedByMinio(u) {
 		return nil
 	}
-	defaultPort := int32(443)
-	if rule.Mode == EgressHTTP {
-		defaultPort = 80
-	}
-	if rule.Port != defaultPort {
+	bucket.Endpoint = u.Hostname()
+	if defaultPort := S3EgressRule(bucket).Port; rule.Port != defaultPort {
 		return fmt.Errorf("actor steps reach the S3 endpoint %s only on port %d, not %d", rule.Host, defaultPort, rule.Port)
 	}
 	return nil

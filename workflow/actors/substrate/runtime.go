@@ -68,7 +68,10 @@ var _ actors.Runtime = &Runtime{}
 // New returns a Runtime for cfg, connecting to the control API it names. The
 // connection is made on the first call. Close it when done.
 func New(cfg *config.ActorsConfig) (*Runtime, error) {
-	if err := validate(cfg); err != nil {
+	if cfg == nil {
+		return nil, errors.New("actors is not configured")
+	}
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	conn, err := dial(cfg.Substrate)
@@ -78,22 +81,6 @@ func New(cfg *config.ActorsConfig) (*Runtime, error) {
 	r := newRuntime(cfg, conn)
 	r.conn = conn
 	return r, nil
-}
-
-// NewForConn returns a Runtime for cfg that calls the control API over conn,
-// which the caller owns. Tests use it with a fake control API.
-func NewForConn(cfg *config.ActorsConfig, conn grpc.ClientConnInterface) (*Runtime, error) {
-	if err := validate(cfg); err != nil {
-		return nil, err
-	}
-	return newRuntime(cfg, conn), nil
-}
-
-func validate(cfg *config.ActorsConfig) error {
-	if cfg == nil {
-		return errors.New("actors is not configured")
-	}
-	return cfg.Validate()
 }
 
 // newRuntime returns a Runtime that calls the control API over conn, each
@@ -132,7 +119,7 @@ func (r *Runtime) ref(actor actors.ActorRef) (objectRef, error) {
 		return objectRef{}, err
 	}
 	if actor.Scope != "" && actor.Scope != atespace {
-		return objectRef{}, fmt.Errorf("actor %s was recorded in atespace %q, but namespace %q is now mapped to %q: %w", actor.Name, actor.Scope, actor.Namespace, atespace, actors.ErrScopeChanged)
+		return objectRef{}, fmt.Errorf("actor %s was recorded in atespace %q, but namespace %q is now mapped to %q", actor.Name, actor.Scope, actor.Namespace, atespace)
 	}
 	return objectRef{atespace, actor.Name}, nil
 }
@@ -157,6 +144,17 @@ func (r *Runtime) getActor(ctx context.Context, ref objectRef) (*ateapi.Actor, e
 		return nil, fmt.Errorf("actor %s is being deleted: %w", ref, actors.ErrNotFound)
 	}
 	return a, nil
+}
+
+// lookup returns the Substrate reference of an actor (ref) and the actor
+// (getActor).
+func (r *Runtime) lookup(ctx context.Context, actor actors.ActorRef) (objectRef, *ateapi.Actor, error) {
+	ref, err := r.ref(actor)
+	if err != nil {
+		return ref, nil, err
+	}
+	a, err := r.getActor(ctx, ref)
+	return ref, a, err
 }
 
 // Start implements actors.Runtime.
@@ -335,7 +333,7 @@ func (r *Runtime) ensureForkTag(ctx context.Context, source objectRef, tagName s
 	if got := tag.GetSourceActor().GetName(); got != source.name {
 		return nil, "", actors.StartResult{}, fmt.Errorf("fork tag %s was taken from actor %q, not %q", tagRef, got, source.name)
 	}
-	if tag.GetStatus().GetSnapshot().GetDurableSnapshot().GetState() != ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+	if !stored(tag.GetStatus().GetSnapshot()) {
 		// CreateTag is synchronous, so an incomplete tag is one whose
 		// creation failed or timed out. Substrate's way to retry is to
 		// delete the tag and create it again.
@@ -483,11 +481,7 @@ func (r *Runtime) Suspend(ctx context.Context, actor actors.ActorRef) error {
 }
 
 func (r *Runtime) suspend(ctx context.Context, actor actors.ActorRef) (*ateapi.Actor, error) {
-	ref, err := r.ref(actor)
-	if err != nil {
-		return nil, err
-	}
-	a, err := r.getActor(ctx, ref)
+	ref, a, err := r.lookup(ctx, actor)
 	if err != nil {
 		return nil, err
 	}
@@ -525,11 +519,7 @@ func (r *Runtime) Checkpoint(ctx context.Context, actor actors.ActorRef) (int64,
 // actor still has the uid and version it checked: if another call changed it
 // in between, Agent Substrate answers Aborted, and the retry checks again.
 func (r *Runtime) Revert(ctx context.Context, req actors.RevertRequest) error {
-	ref, err := r.ref(req.Actor)
-	if err != nil {
-		return err
-	}
-	a, err := r.getActor(ctx, ref)
+	ref, a, err := r.lookup(ctx, req.Actor)
 	if err != nil {
 		return err
 	}
@@ -561,11 +551,7 @@ func (r *Runtime) Revert(ctx context.Context, req actors.RevertRequest) error {
 // Delete implements actors.Runtime. It deletes the actor before its fork tag:
 // an actor whose tag is deleted before its first suspend cannot be resumed.
 func (r *Runtime) Delete(ctx context.Context, actor actors.ActorRef) error {
-	ref, err := r.ref(actor)
-	if err != nil {
-		return err
-	}
-	a, err := r.getActor(ctx, ref)
+	ref, a, err := r.lookup(ctx, actor)
 	if errors.Is(err, actors.ErrNotFound) {
 		// An earlier Delete may have removed the actor but not the tag it
 		// was forked from, which is named after the actor.
@@ -594,11 +580,7 @@ func (r *Runtime) deleteTag(ctx context.Context, tag objectRef) error {
 
 // Status implements actors.Runtime.
 func (r *Runtime) Status(ctx context.Context, actor actors.ActorRef) (actors.Status, error) {
-	ref, err := r.ref(actor)
-	if err != nil {
-		return actors.Status{}, err
-	}
-	a, err := r.getActor(ctx, ref)
+	ref, a, err := r.lookup(ctx, actor)
 	if err != nil {
 		return actors.Status{}, err
 	}

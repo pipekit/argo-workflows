@@ -87,21 +87,19 @@ func TestCallTimeoutUnansweredCall(t *testing.T) {
 		cfg := testConfig()
 		timeout := 300 * time.Millisecond
 		cfg.Substrate.CallTimeout = &metav1.Duration{Duration: timeout}
-		r, err := NewForConn(cfg, dialUnanswered(t))
-		require.NoError(t, err)
+		r := newRuntime(cfg, dialUnanswered(t))
 
 		began := time.Now()
-		_, err = r.Status(t.Context(), ref("abc-1"))
+		_, err := r.Status(t.Context(), ref("abc-1"))
 		assertCutByCallTimeout(t, err, time.Since(began), timeout)
 	})
 	t.Run("earlier caller deadline", func(t *testing.T) {
-		r, err := NewForConn(testConfig(), dialUnanswered(t)) // the default 10s
-		require.NoError(t, err)
+		r := newRuntime(testConfig(), dialUnanswered(t)) // the default 10s
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
 
 		began := time.Now()
-		_, err = r.Status(ctx, ref("abc-1"))
+		_, err := r.Status(ctx, ref("abc-1"))
 		elapsed := time.Since(began)
 		require.Error(t, err)
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))

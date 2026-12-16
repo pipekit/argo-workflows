@@ -606,7 +606,7 @@ actors: |
         secretKeyRef: {name: openrouter, key: key}
 ```
 
-`secretKeyRef.optional: true` is refused: the credential is required.
+`secretKeyRef` takes only `name` and `key`: the credential is always required, so `optional` is refused as an unknown key.
 
 The gateway replaces the header only in a request that already carries it; it never adds one.
 Code in the actor must therefore send the header with a placeholder value, for example `Authorization: Bearer placeholder`, or `x-api-key: placeholder` for the rule above.

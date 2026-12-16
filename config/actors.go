@@ -185,10 +185,10 @@ func (c *SubstrateConfig) WorkerSelectorFor(namespace, pool string) (map[string]
 	}
 	p, ok := c.WorkerPools[pool]
 	if !ok {
-		return nil, fmt.Errorf("worker pool %q is not in actors.substrate.workerPools; %s", pool, c.workerPoolsHint(namespace))
+		return nil, fmt.Errorf("worker pool %q is not in actors.substrate.workerPools; namespace %q may use %s", pool, namespace, WorkerPoolsHint(c.WorkerPoolsFor(namespace)))
 	}
 	if len(p.Namespaces) > 0 && !slices.Contains(p.Namespaces, namespace) {
-		return nil, fmt.Errorf("namespace %q may not use worker pool %q; %s", namespace, pool, c.workerPoolsHint(namespace))
+		return nil, fmt.Errorf("namespace %q may not use worker pool %q; namespace %q may use %s", namespace, pool, namespace, WorkerPoolsHint(c.WorkerPoolsFor(namespace)))
 	}
 	return p.WorkerSelector, nil
 }
@@ -205,12 +205,12 @@ func (c *SubstrateConfig) WorkerPoolsFor(namespace string) []string {
 	return pools
 }
 
-func (c *SubstrateConfig) workerPoolsHint(namespace string) string {
-	pools := c.WorkerPoolsFor(namespace)
+// WorkerPoolsHint names the worker pools a namespace may pick, for an error.
+func WorkerPoolsHint(pools []string) string {
 	if len(pools) == 0 {
-		return fmt.Sprintf("namespace %q may use no named worker pool", namespace)
+		return "no named worker pool"
 	}
-	return fmt.Sprintf("namespace %q may use %s", namespace, strings.Join(pools, ", "))
+	return strings.Join(pools, ", ")
 }
 
 // EgressRuleFor returns the actors.substrate.egress rule that decides host
@@ -298,9 +298,6 @@ type SubstrateSecretKeyRef struct {
 	// Key is the key in the Secret.
 	// Required.
 	Key string `json:"key,omitempty"`
-
-	// Optional must not be true: a rule's credential is never optional.
-	Optional *bool `json:"optional,omitempty"`
 }
 
 // SubstrateIssuer is the issuer of the JWTs that name actors.
@@ -584,9 +581,6 @@ func (r SubstrateEgressRule) validate(path string) error {
 	}
 	if c.SecretKeyRef.Name == "" || c.SecretKeyRef.Key == "" {
 		return fmt.Errorf("%s.credential.secretKeyRef.name and key are required", path)
-	}
-	if c.SecretKeyRef.Optional != nil && *c.SecretKeyRef.Optional {
-		return fmt.Errorf("%s.credential.secretKeyRef.optional: true is not supported: the credential is required", path)
 	}
 	return nil
 }

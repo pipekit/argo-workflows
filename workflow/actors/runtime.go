@@ -19,9 +19,9 @@ import (
 //
 // Every call names the actor's Kubernetes namespace; the runtime maps it to its
 // isolation scope (an atespace on Agent Substrate). A call that also names the
-// scope recorded for the actor is refused with ErrScopeChanged unless the
-// namespace is still mapped to it, so a changed mapping never redirects a
-// call to another tenant's actors. The controller chooses actor names
+// scope recorded for the actor is refused unless the namespace is still
+// mapped to it, so a changed mapping never redirects a call to another
+// tenant's actors. The controller chooses actor names
 // and records them before it calls Start, so every call is keyed by name and
 // can be repeated. Create-or-reuse by key is the controller's job: it maps keys
 // to names and passes RequireExisting when an actor must not be created.
@@ -47,8 +47,8 @@ type Runtime interface {
 	// Revert discards everything a running, crashed or suspended actor did
 	// since its durable snapshot and leaves it suspended at that snapshot. It
 	// first checks that the durable snapshot is the given generation and is
-	// stored, and returns ErrGenerationMismatch otherwise. Reverting a running
-	// actor also stops it.
+	// stored, and returns a *GenerationMismatchError otherwise. Reverting a
+	// running actor also stops it.
 	Revert(ctx context.Context, req RevertRequest) error
 	// Delete removes the actor and the fork tag it was created from, if any.
 	// Deleting a missing actor is not an error.
@@ -67,8 +67,7 @@ type ActorRef struct {
 	Namespace string
 	// Scope, if set, is the runtime's isolation scope recorded for the
 	// actor (status.actors[].scope): an atespace on Agent Substrate. The
-	// call is refused with ErrScopeChanged unless Namespace is mapped to
-	// it.
+	// call is refused unless Namespace is mapped to it.
 	Scope string
 	// Name is the actor's runtime name, chosen by the controller.
 	Name string
@@ -230,16 +229,9 @@ var (
 	ErrSourceUnusable = errors.New("fork source cannot be used")
 	// ErrCrashed means the actor crashed. Revert or Delete it.
 	ErrCrashed = errors.New("actor crashed")
-	// ErrGenerationMismatch means the actor's durable snapshot is not the
-	// checkpoint Revert was asked to restore, or is not yet stored. Revert
-	// returns it as a *GenerationMismatchError.
-	ErrGenerationMismatch = errors.New("actor snapshot is not the checkpoint")
 	// ErrScopeNotFound means the namespace is not mapped, or its scope
 	// does not exist.
 	ErrScopeNotFound = errors.New("no atespace for namespace")
-	// ErrScopeChanged means the namespace is no longer mapped to the
-	// scope recorded for the actor.
-	ErrScopeChanged = errors.New("namespace no longer mapped to the actor's atespace")
 	// ErrUnavailable means the runtime could not be reached, or did not
 	// answer in time. Errors that wrap it are transient; see Unavailable.
 	ErrUnavailable = errors.New("actor runtime unavailable")
@@ -302,9 +294,9 @@ func (e *unavailableError) Unwrap() error { return e.err }
 
 func (e *unavailableError) Is(target error) bool { return target == ErrUnavailable }
 
-// GenerationMismatchError is ErrGenerationMismatch for the actor whose
-// latest snapshot is generation Found, stored or not, where Want was asked
-// for.
+// GenerationMismatchError means the actor's latest snapshot, generation
+// Found, stored or not, is not the checkpoint Want that Revert was asked to
+// restore, or is not yet stored.
 type GenerationMismatchError struct {
 	Actor  ActorRef
 	Found  int64
@@ -313,8 +305,5 @@ type GenerationMismatchError struct {
 }
 
 func (e *GenerationMismatchError) Error() string {
-	return fmt.Sprintf("actor %s: latest snapshot is generation %d (stored: %t), want %d: %v", e.Actor, e.Found, e.Stored, e.Want, ErrGenerationMismatch)
+	return fmt.Sprintf("actor %s: latest snapshot is generation %d (stored: %t), want %d: actor snapshot is not the checkpoint", e.Actor, e.Found, e.Stored, e.Want)
 }
-
-// Is makes errors.Is(err, ErrGenerationMismatch) true.
-func (e *GenerationMismatchError) Is(target error) bool { return target == ErrGenerationMismatch }

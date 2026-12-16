@@ -45,10 +45,9 @@ type snapshot struct {
 }
 
 type actor struct {
-	state   actors.State
-	reason  string
-	egress  []actors.EgressRule
-	forkTag string
+	state  actors.State
+	reason string
+	egress []actors.EgressRule
 	// live is what the running actor holds: its memory, processes and files.
 	live map[string]string
 	// snap is the durable snapshot, nil until the first suspend.
@@ -61,8 +60,6 @@ type tag struct {
 	data map[string]string
 }
 
-type tagKey struct{ namespace, name string }
-
 // nameKey identifies an actor by namespace and name, whatever atespace a
 // call names.
 type nameKey struct{ namespace, name string }
@@ -72,9 +69,10 @@ func nameOf(ref actors.ActorRef) nameKey { return nameKey{ref.Namespace, ref.Nam
 // Runtime is an in-memory actors.Runtime. The zero value is not usable; call
 // New. It is safe for concurrent use.
 type Runtime struct {
-	mu         sync.Mutex
-	actors     map[nameKey]*actor
-	tags       map[tagKey]*tag
+	mu     sync.Mutex
+	actors map[nameKey]*actor
+	// tags maps a forked actor to the tag it was created from.
+	tags       map[nameKey]*tag
 	namespaces map[string]actors.AgentInfo
 	errs       map[Op][]error
 	calls      []Call
@@ -89,7 +87,7 @@ var _ actors.Runtime = &Runtime{}
 func New() *Runtime {
 	return &Runtime{
 		actors:     map[nameKey]*actor{},
-		tags:       map[tagKey]*tag{},
+		tags:       map[nameKey]*tag{},
 		namespaces: map[string]actors.AgentInfo{},
 		errs:       map[Op][]error{},
 	}
@@ -234,7 +232,8 @@ func (r *Runtime) Actors(namespace string) []string {
 	return names
 }
 
-// Tags returns the sorted names of the namespace's fork tags.
+// Tags returns the sorted names of the namespace's actors that have a fork
+// tag.
 func (r *Runtime) Tags(namespace string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -279,7 +278,7 @@ func (r *Runtime) checkRef(ref actors.ActorRef) error {
 		return err
 	}
 	if mapped := r.namespaces[ref.Namespace].Scope; ref.Scope != "" && ref.Scope != mapped {
-		return fmt.Errorf("%s: recorded atespace %q, namespace mapped to %q: %w", ref, ref.Scope, mapped, actors.ErrScopeChanged)
+		return fmt.Errorf("%s: recorded atespace %q, namespace mapped to %q", ref, ref.Scope, mapped)
 	}
 	return nil
 }
@@ -351,17 +350,15 @@ func (r *Runtime) create(req actors.StartRequest) (*actor, actors.StartResult, e
 		}
 		// Tagging stores the source's snapshot, as Substrate's CreateTag does.
 		src.snap.stored = true
-		name := forkTagName(ref.Name)
-		r.tags[tagKey{ref.Namespace, name}] = &tag{data: maps.Clone(src.snap.data)}
-		a.fromTag(name, r.tags[tagKey{ref.Namespace, name}])
+		r.tags[nameOf(ref)] = &tag{data: maps.Clone(src.snap.data)}
+		a.fromTag(r.tags[nameOf(ref)])
 	}
 	return a, actors.StartResult{}, nil
 }
 
 // fromTag makes the actor a copy of the tag, whose snapshot becomes its
 // durable snapshot at generation 1.
-func (a *actor) fromTag(name string, t *tag) {
-	a.forkTag = name
+func (a *actor) fromTag(t *tag) {
 	a.snap = &snapshot{generation: 1, data: maps.Clone(t.data), stored: true}
 	a.live = maps.Clone(t.data)
 }
@@ -490,20 +487,10 @@ func (r *Runtime) Delete(_ context.Context, ref actors.ActorRef) error {
 	if err := r.checkRef(ref); err != nil {
 		return err
 	}
-	if a, ok := r.actors[nameOf(ref)]; ok {
-		delete(r.actors, nameOf(ref))
-		if a.forkTag != "" {
-			delete(r.tags, tagKey{ref.Namespace, a.forkTag})
-		}
-		return nil
-	}
-	// An earlier Delete may have left the tag.
-	delete(r.tags, tagKey{ref.Namespace, forkTagName(ref.Name)})
+	delete(r.actors, nameOf(ref))
+	delete(r.tags, nameOf(ref))
 	return nil
 }
-
-// forkTagName is the name of the tag a fork is created from.
-func forkTagName(actor string) string { return actor + "-fork" }
 
 // Status implements actors.Runtime.
 func (r *Runtime) Status(_ context.Context, ref actors.ActorRef) (actors.Status, error) {

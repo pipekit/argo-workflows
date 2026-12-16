@@ -115,7 +115,10 @@ func TestActorsConfigIsParsedStrictly(t *testing.T) {
 		_, err := parseActors(t, "substrate:\n  egress:\n  - "+rule+"\n")
 		require.ErrorContains(t, err, "unknown field", rule)
 	}
-	_, err := parseActors(t, "limits:\n  default:\n    maxActorCPU: 4\n")
+	// A rule's credential is never optional.
+	_, err := parseActors(t, "substrate:\n  egress:\n  - {host: a.example.com, credential: {secretKeyRef: {name: a, key: b, optional: true}}}\n")
+	require.ErrorContains(t, err, `unknown field "optional"`)
+	_, err = parseActors(t, "limits:\n  default:\n    maxActorCPU: 4\n")
 	require.ErrorContains(t, err, `unknown field "maxActorCPU"`)
 }
 
@@ -194,7 +197,6 @@ func TestActorsConfigValidate(t *testing.T) {
 		{"egress host not lowercase", func(c *ActorsConfig) { c.Substrate.Egress[1].Host = "Registry.example.com" }, `actors.substrate.egress[1].host: "Registry.example.com" must be a lowercase DNS name`},
 		{"egress host twice", func(c *ActorsConfig) { c.Substrate.Egress[1].Host = c.Substrate.Egress[0].Host }, `actors.substrate.egress[1].host: "llm-gateway.example" is listed twice`},
 		{"egress credential without secret", func(c *ActorsConfig) { c.Substrate.Egress[0].Credential.SecretKeyRef = SubstrateSecretKeyRef{} }, "actors.substrate.egress[0].credential.secretKeyRef.name and key are required"},
-		{"egress credential optional", func(c *ActorsConfig) { c.Substrate.Egress[2].Credential.SecretKeyRef.Optional = new(true) }, "actors.substrate.egress[2].credential.secretKeyRef.optional: true is not supported"},
 		{"short URL lifetime", func(c *ActorsConfig) { c.SignedURLLifetime.Duration = time.Second }, "actors.signedURLLifetime must be between 1m0s and 168h0m0s, got 1s"},
 		{"long URL lifetime", func(c *ActorsConfig) { c.SignedURLLifetime.Duration = 8 * 24 * time.Hour }, "actors.signedURLLifetime must be between 1m0s and 168h0m0s, got 192h0m0s"},
 	} {
@@ -218,13 +220,6 @@ func TestActorsConfigSample(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, c.Substrate)
 	c.Substrate.ExecutorImage = "quay.io/argoproj/argoexec:v4.2.0" + actorsDigest
-	require.NoError(t, c.Validate())
-}
-
-func TestActorsConfigOptionalFalse(t *testing.T) {
-	c, err := parseActors(t, actorsYAML)
-	require.NoError(t, err)
-	c.Substrate.Egress[0].Credential.SecretKeyRef.Optional = new(false)
 	require.NoError(t, c.Validate())
 }
 

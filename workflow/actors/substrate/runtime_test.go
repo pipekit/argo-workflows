@@ -54,9 +54,8 @@ func newTestRuntime(t *testing.T, cfg *config.ActorsConfig, opts ...grpc.DialOpt
 	conn, stop, err := srv.Dial(opts...)
 	require.NoError(t, err)
 	t.Cleanup(stop)
-	r, err := NewForConn(cfg, conn)
-	require.NoError(t, err)
-	return r, srv
+	require.NoError(t, cfg.Validate())
+	return newRuntime(cfg, conn), srv
 }
 
 func ref(name string) actors.ActorRef { return actors.ActorRef{Namespace: namespace, Name: name} }
@@ -156,9 +155,7 @@ func TestStartSizesActor(t *testing.T) {
 }
 
 func TestTemplateNameDependsOnSettings(t *testing.T) {
-	cfg := testConfig()
-	r, err := NewForConn(cfg, nil)
-	require.NoError(t, err)
+	r := newRuntime(testConfig(), nil)
 	name := func(r *Runtime) string {
 		tmpl, err := r.templateFor(namespace, image, actors.Resources{}, "")
 		require.NoError(t, err)
@@ -176,9 +173,8 @@ func TestTemplateNameDependsOnSettings(t *testing.T) {
 	} {
 		cfg := testConfig()
 		change(cfg.Substrate)
-		other, err := NewForConn(cfg, nil)
-		require.NoError(t, err)
-		assert.NotEqual(t, base, name(other), desc)
+		require.NoError(t, cfg.Validate())
+		assert.NotEqual(t, base, name(newRuntime(cfg, nil)), desc)
 	}
 }
 
@@ -516,6 +512,27 @@ func TestForkFromUnusableSource(t *testing.T) {
 	require.ErrorIs(t, err, actors.ErrSourceUnusable)
 }
 
+// A tag under the fork's tag name that holds another actor's state must not
+// be forked from: the fork would start as a copy of the wrong actor.
+func TestForkRefusesTagOfAnotherActor(t *testing.T) {
+	r, srv := newTestRuntime(t, testConfig())
+	ctx := t.Context()
+	for _, name := range []string{"abc-src", "abc-other"} {
+		start(t, r, actors.StartRequest{Actor: ref(name), Image: image})
+		require.NoError(t, r.Suspend(ctx, ref(name)))
+	}
+	_, err := srv.CreateTag(ctx, &ateapi.CreateTagRequest{Tag: &ateapi.Tag{
+		Metadata:    &ateapi.ResourceMetadata{Atespace: atespace, Name: "abc-fork-fork"},
+		Scope:       ateapi.TagScope_TAG_SCOPE_ATESPACE,
+		SourceActor: &ateapi.ObjectRef{Atespace: atespace, Name: "abc-other"},
+	}})
+	require.NoError(t, err)
+
+	_, err = r.Start(ctx, actors.StartRequest{Actor: ref("abc-fork"), ForkFrom: "abc-src"})
+	require.ErrorContains(t, err, `fork tag team-a/abc-fork-fork was taken from actor "abc-other", not "abc-src"`)
+	assert.NotContains(t, srv.Actors(atespace), "abc-fork")
+}
+
 func TestForkFromRetriesIncompleteTag(t *testing.T) {
 	r, srv := newTestRuntime(t, testConfig())
 	ctx := t.Context()
@@ -590,7 +607,9 @@ func TestSuspendCheckpointRevert(t *testing.T) {
 	start(t, r, actors.StartRequest{Actor: a})
 	require.NoError(t, r.Suspend(ctx, a))
 	err = r.Revert(ctx, actors.RevertRequest{Actor: a, Generation: gen})
-	require.ErrorIs(t, err, actors.ErrGenerationMismatch)
+	var mismatch *actors.GenerationMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	assert.Equal(t, actors.GenerationMismatchError{Actor: a, Found: 3, Stored: true, Want: 2}, *mismatch)
 
 	// A checkpoint of a running actor suspends it and stores the snapshot.
 	start(t, r, actors.StartRequest{Actor: a})
@@ -670,6 +689,64 @@ func TestStatusAndCallsOnMissingActor(t *testing.T) {
 	require.ErrorIs(t, r.Revert(ctx, actors.RevertRequest{Actor: a, Generation: 1}), actors.ErrNotFound)
 }
 
+// An actor being deleted still has a name, but can no longer be used.
+func TestActorBeingDeletedIsNotFound(t *testing.T) {
+	r, srv := newTestRuntime(t, testConfig())
+	ctx := t.Context()
+	a := ref("abc-1")
+	start(t, r, actors.StartRequest{Actor: a, Image: image})
+	require.NoError(t, srv.SetState(atespace, "abc-1", ateapi.ActorState_ACTOR_STATE_DELETING))
+
+	_, err := r.Status(ctx, a)
+	require.ErrorIs(t, err, actors.ErrNotFound)
+	require.ErrorIs(t, r.Suspend(ctx, a), actors.ErrNotFound)
+	_, err = r.Start(ctx, actors.StartRequest{Actor: a, Image: image, RequireExisting: true})
+	require.ErrorIs(t, err, actors.ErrNotFound)
+}
+
+// A Start that finds no actor, and whose create another call overtakes,
+// carries on with the actor that call created.
+func TestStartTakesActorCreatedMeanwhile(t *testing.T) {
+	h := &hooks{}
+	r, srv := newTestRuntime(t, testConfig(), h.option())
+	ctx := t.Context()
+	var uid string
+	h.set("CreateActor", func() {
+		other, err := srv.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+			Metadata:      &ateapi.ResourceMetadata{Atespace: atespace, Name: "abc-1"},
+			ActorTemplate: &ateapi.ObjectRef{Atespace: atespace, Name: srv.Templates(atespace)[0].GetMetadata().GetName()},
+		}})
+		require.NoError(t, err)
+		uid = other.GetMetadata().GetUid()
+	})
+	start(t, r, actors.StartRequest{Actor: ref("abc-1"), Image: image})
+	a := srv.Actor(atespace, "abc-1")
+	assert.Equal(t, ateapi.ActorState_ACTOR_STATE_RUNNING, a.GetStatus().GetState())
+	require.NotEmpty(t, uid)
+	assert.Equal(t, uid, a.GetMetadata().GetUid())
+}
+
+// An actor created before its template's first snapshot is built holds no
+// snapshot, so there is nothing a later Revert could restore.
+func TestCheckpointRefusesActorWithoutSnapshot(t *testing.T) {
+	r, srv := newTestRuntime(t, testConfig())
+	ctx := t.Context()
+	srv.SetGoldenDelay(1)
+	tmpl, err := r.templateFor(namespace, image, actors.Resources{}, "")
+	require.NoError(t, err)
+	tmpl.Metadata.Atespace = atespace
+	_, err = srv.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{ActorTemplate: tmpl})
+	require.NoError(t, err)
+	_, err = srv.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: atespace, Name: "abc-1"},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: atespace, Name: tmpl.GetMetadata().GetName()},
+	}})
+	require.NoError(t, err)
+
+	_, _, err = r.Checkpoint(ctx, ref("abc-1"))
+	require.ErrorContains(t, err, "holds no snapshot to checkpoint")
+}
+
 // TestRecordedAtespace checks that a call naming the atespace recorded for
 // an actor is refused once the namespace is mapped elsewhere, and makes no
 // Substrate call.
@@ -679,9 +756,10 @@ func TestRecordedAtespace(t *testing.T) {
 	start(t, r, actors.StartRequest{Actor: ref("abc-1"), Image: image})
 	before := len(srv.Calls())
 	moved := actors.ActorRef{Namespace: namespace, Scope: "old-team-a", Name: "abc-1"}
-	require.ErrorIs(t, r.Delete(ctx, moved), actors.ErrScopeChanged)
+	const refusal = `was recorded in atespace "old-team-a", but namespace "argo" is now mapped to "team-a"`
+	require.ErrorContains(t, r.Delete(ctx, moved), refusal)
 	_, err := r.Status(ctx, moved)
-	require.ErrorIs(t, err, actors.ErrScopeChanged)
+	require.ErrorContains(t, err, refusal)
 	assert.Len(t, srv.Calls(), before)
 	assert.Contains(t, srv.Actors(atespace), "abc-1")
 
@@ -727,6 +805,12 @@ func TestToken(t *testing.T) {
 	srv.RequireToken("three")
 	_, err = r.Status(ctx, ref("abc-1"))
 	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	require.NoError(t, os.WriteFile(tokenFile, []byte("\n"), 0o600))
+	before := len(srv.Calls())
+	_, err = r.Status(ctx, ref("abc-1"))
+	require.ErrorContains(t, err, "actors.substrate.tokenFile "+tokenFile+" is empty")
+	assert.Len(t, srv.Calls(), before, "no call goes out without a token")
 }
 
 func TestNew(t *testing.T) {
@@ -747,10 +831,6 @@ func TestNew(t *testing.T) {
 	r, err := New(cfg)
 	require.NoError(t, err)
 	require.NoError(t, r.Close())
-}
-
-func TestForkTagName(t *testing.T) {
-	assert.Equal(t, "abc-1-fork", forkTagName("abc-1"))
 }
 
 func TestClassify(t *testing.T) {
@@ -924,7 +1004,9 @@ func TestGuardMismatchIsRetried(t *testing.T) {
 		assert.True(t, actors.IsTransient(err))
 		assert.Equal(t, int32(gen+1), latestSnapshot(srv.Actor(atespace, "abc-1")).GetGeneration(), "not reverted")
 		err = r.Revert(ctx, actors.RevertRequest{Actor: a, Generation: gen})
-		require.ErrorIs(t, err, actors.ErrGenerationMismatch)
+		var mismatch *actors.GenerationMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Equal(t, gen+1, mismatch.Found)
 	})
 }
 
