@@ -389,8 +389,52 @@ func TestErrorsRedactSignedURLs(t *testing.T) {
 	assert.NotContains(t, err.Error(), "secret")
 }
 
+// TestErrorsRedactUnparsableSignedURLs checks that a signed URL that can't be
+// parsed, in the artifact or in a redirect, leaves no signature in the error.
+func TestErrorsRedactUnparsableSignedURLs(t *testing.T) {
+	ctx := logging.TestContext(t.Context())
+	redirect := ""
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", redirect)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer svr.Close()
+	driver := &ArtifactDriver{Client: &http.Client{}}
+	file := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
+
+	for _, tt := range []struct{ name, url, redirect, want string }{
+		{name: "S3", url: "https://s3.example.com/b/%zz?X-Amz-Expires=60&X-Amz-Signature=secret", want: "https://s3.example.com/b/%zz"},
+		{name: "GCS", url: "https://storage.example.com/b/%zz?X-Goog-Signature=secret", want: "https://storage.example.com/b/%zz"},
+		{name: "Azure", url: "https://azure.example.com/b/%zz?sv=1&sig=secret", want: "https://azure.example.com/b/%zz"},
+		{name: "no question mark", url: "https://s3.example.com:9000&X-Amz-Signature=secret", want: "a signed URL"},
+		{name: "redirect", url: svr.URL + "/b/k", redirect: "https://s3.example.com/b/%zz?X-Amz-Signature=secret", want: svr.URL + "/b/k"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			redirect = tt.redirect
+			for kind, loc := range map[string]wfv1.ArtifactLocation{
+				"http":        {HTTP: &wfv1.HTTPArtifact{URL: tt.url}},
+				"artifactory": {Artifactory: &wfv1.ArtifactoryArtifact{URL: tt.url}},
+			} {
+				art := &wfv1.Artifact{ArtifactLocation: loc}
+				for op, err := range map[string]error{
+					"load":        driver.Load(ctx, art, filepath.Join(t.TempDir(), "in")),
+					"save":        driver.Save(ctx, file, art),
+					"save stream": driver.SaveStream(ctx, strings.NewReader("x"), art),
+				} {
+					require.Error(t, err, "%s %s", kind, op)
+					assert.NotContains(t, err.Error(), "secret", "%s %s", kind, op)
+					assert.Contains(t, err.Error(), tt.want, "%s %s", kind, op)
+				}
+			}
+		})
+	}
+}
+
 func TestRedact(t *testing.T) {
 	assert.Equal(t, "https://s3.example.com/b/k", redact("https://s3.example.com/b/k?X-Amz-Date=1&X-Amz-Signature=abc"))
 	assert.Equal(t, "https://example.com/k?v=1", redact("https://example.com/k?v=1"), "not a signed URL")
+	assert.Equal(t, "https://example.com/%zz", redact("https://example.com/%zz?X-Amz-Signature=abc"), "a path that can't be parsed")
+	assert.Equal(t, "https://example.com/k", redact("https://example.com/k?X-Amz-Signature=abc%zz"), "a query that can't be parsed")
 	assert.Equal(t, "https://example.com/k", redact("https://example.com/k"))
 }
