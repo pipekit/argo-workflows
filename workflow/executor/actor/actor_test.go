@@ -184,7 +184,7 @@ func startActorIn(t *testing.T, agent *fakeAgent, gracePeriod time.Duration, tas
 		},
 		executor.ProcessConfig{
 			TerminationGracePeriod: gracePeriod,
-			Actor:                  executor.ActorProcessConfig{Environ: []string{"PATH=" + os.Getenv("PATH")}, OwnFiles: protected},
+			Actor:                  executor.ActorProcessConfig{Environ: []string{"PATH=" + os.Getenv("PATH")}, OwnFiles: protected}, //nolint:forbidigo // the test commands need the PATH of the test process
 		})
 	require.NoError(t, err)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")

@@ -58,7 +58,7 @@ func (h *harness) startExecutor(actorName string) {
 		executor.ProcessConfig{
 			TerminationGracePeriod: time.Second,
 			TaskResultRetryTimeout: 500 * time.Millisecond,
-			Actor:                  executor.ActorProcessConfig{Environ: []string{"PATH=" + os.Getenv("PATH")}},
+			Actor:                  executor.ActorProcessConfig{Environ: []string{"PATH=" + os.Getenv("PATH")}}, //nolint:forbidigo // the test commands need the PATH of the test process
 		})
 	require.NoError(h.t, err)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")

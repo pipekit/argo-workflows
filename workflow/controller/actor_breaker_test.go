@@ -203,7 +203,7 @@ func TestActorBreakerDefersCleanup(t *testing.T) {
 	clock := testingclock.NewFakeClock(time.Now())
 	h.useClock(clock)
 	h.runStep("create")
-	h.endLastStep("join")
+	h.endLastStep()
 	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
 
 	h.openBreaker(clock.Now())

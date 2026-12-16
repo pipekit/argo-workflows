@@ -86,7 +86,7 @@ func TestActorsAbandon(t *testing.T) {
 func TestActorsAbandonMakesNoRuntimeCall(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
 	h.runStep("create")
-	h.endLastStep("join")
+	h.endLastStep()
 	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
 	holder := &h.controller.actorRuntime
 	ref := h.ref(h.stored().Status.Actors[0].Name)

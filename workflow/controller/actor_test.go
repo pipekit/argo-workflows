@@ -352,14 +352,14 @@ func (h *actorHarness) runStep(name string) *wfv1.NodeStatus {
 	return h.node(name)
 }
 
-// endLastStep runs the workflow's last step, name, to its end in one
+// endLastStep runs the workflow's last step, join, to its end in one
 // operation, which completes the workflow, and makes the call that settles
 // its actor, so that the next operation is the first to see the workflow
 // completed.
-func (h *actorHarness) endLastStep(name string) {
+func (h *actorHarness) endLastStep() {
 	h.t.Helper()
-	node := h.dispatch(name)
-	require.NotNil(h.t, node.ActorTask, "node %s: %s", name, node.Message)
+	node := h.dispatch("join")
+	require.NotNil(h.t, node.ActorTask, "node join: %s", node.Message)
 	h.handOut(node.ID)
 	h.complete(node.ID, wfv1.NodeSucceeded, "")
 	h.runCalls()

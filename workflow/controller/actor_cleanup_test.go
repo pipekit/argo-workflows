@@ -397,7 +397,7 @@ func TestActorCleanupBacksOffWhileUnavailable(t *testing.T) {
 func TestActorCleanupRemovesNoArtifactGCFinalizer(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
 	h.runStep("create")
-	h.endLastStep("join")
+	h.endLastStep()
 	require.Equal(t, []string{common.FinalizerActors}, h.stored().Finalizers)
 
 	hook := logging.NewTestHook()

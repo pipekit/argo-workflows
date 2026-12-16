@@ -139,7 +139,7 @@ func TestActorTaskDeadline(t *testing.T) {
 func TestActorAgentKeptUntilCleanup(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
 	h.runStep("create")
-	h.endLastStep("join")
+	h.endLastStep()
 	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
 	require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
 	assert.True(t, h.agentPodKept(), "kept while the actors finalizer is there")
