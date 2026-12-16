@@ -116,8 +116,10 @@ Steps in one actor run one at a time, so the DAG or steps must order each step t
 Otherwise the node fails with a message that names the earlier step, and is not retried.
 For this reason a loop (`withItems`, `withParam`, `withSequence`) over steps that reuse one key fails: give each item its own key, fork from the key, or loop inside one step.
 Before a step runs, its actor's executor removes whatever an earlier step in the actor left at the step's declared output paths, `outputs.parameters[].valueFrom.path` and `outputs.artifacts[].path`, so a step never reports an earlier step's output as its own.
+If an output path holds the step's `workingDir`, or the directory the actor's executor runs in, that directory is kept but emptied: with `workingDir: /work/src` and an output at `/work`, the step does not find what an earlier step left in `/work/src`.
 Steps on one key may therefore write their outputs to the same path, but a step must not declare as an output a file or directory it needs to read: read it from another path, or pass it as an input.
 A declared output path must be absolute, and must not be `/argo-tasks`, where the actor's executor keeps its own files, or a directory that holds it.
+It must also not be, or hold, the executor's binary or its other files in the actor.
 
 An input artifact replaces whatever is at its path, a file or a whole directory, whether it came from the image or from an earlier step.
 What was there stays until the artifact has been downloaded.
@@ -300,6 +302,8 @@ With an `expression`, the default is `Always`, so the `expression` decides.
 A step without a `retryStrategy` has no checkpoint.
 A later step on the same key, through `depends: x.Failed`, `continueOn` or an exit handler, sees the actor as the failure left it.
 `argo retry` and `argo resubmit --memoized` refuse to run a step with `key` or `forkFrom` again; use `argo resubmit`.
+`argo resubmit --memoized` also refuses to keep a step that used a key when another step or hook that uses the key, or forks from it, may still run: the new workflow has none of the old one's actors, so what the kept step left would be lost.
+When it can't tell, it refuses: for example when a step that may use the key is in a loop or a retried template that has to continue, or when a key has a parameter that could make it the same key.
 
 ## Field policy
 
@@ -662,6 +666,9 @@ Ordering, retries and forks:
 * A step that runs after a failed step on the same key sees the actor as the failure left it.
 * `argo retry` and `argo resubmit --memoized` refuse to run a step with `key` or `forkFrom` again.
   As `argo retry` always runs the exit handler again, it also refuses a workflow whose exit handler ran such a step.
+  `argo resubmit --memoized` also refuses to keep a step whose key another step may still use or fork from.
+* If an HTTP or plugin step runs first, a later actor step fails when its template is reached only through a `templateRef` in a hook, or through a `templateRef` that contains a variable such as `{{item}}`.
+  For a hook, make it run a template of the workflow itself, with a step that has the `templateRef`.
 * Every actor is deleted when the workflow completes, unless `actorGC` is `Retain`.
 
 Released actors (`actorGC` `Retain`):
