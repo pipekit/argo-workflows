@@ -72,7 +72,7 @@ type SubstrateConfig struct {
 	Issuer SubstrateIssuer `json:"issuer,omitzero"`
 
 	// ExecutorImage is the argoexec image mounted into every actor to run its steps.
-	// Default is the workflow controller's executor image (`--executor-image`).
+	// Default is the workflow controller's executor image: `--executor-image`, else `executor.image`.
 	// Either way it must be pinned by digest, for example `quay.io/argoproj/argoexec:v4.2.0@sha256:<digest>`: Agent Substrate requires it, because changing the image invalidates snapshots.
 	// The image is used as given; tags are not resolved.
 	ExecutorImage string `json:"executorImage,omitempty"`

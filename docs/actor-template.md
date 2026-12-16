@@ -113,7 +113,7 @@ Steps in one actor run one at a time, so the DAG or steps must order each step t
 * A step that reuses or creates key `k`, or forks from `k`, must have the step that last used `k`'s actor as an ancestor, as an earlier attempt of the same retry, or be in the workflow's exit handler while the earlier step is not.
 * Forks of one key may run at the same time.
 
-Otherwise the node fails with a message that names the earlier step, and is not retried.
+Otherwise the node fails with a message that names the earlier step, and is not retried, or the workflow is refused before it runs (see [Limitations](#limitations)).
 For this reason a loop (`withItems`, `withParam`, `withSequence`) over steps that reuse one key fails: give each item its own key, fork from the key, or loop inside one step.
 Before a step runs, its actor's executor removes whatever an earlier step in the actor left at the step's declared output paths, `outputs.parameters[].valueFrom.path` and `outputs.artifacts[].path`, so a step never reports an earlier step's output as its own.
 If an output path holds the step's `workingDir`, or the directory the actor's executor runs in, that directory is kept but emptied: with `workingDir: /work/src` and an output at `/work`, the step does not find what an earlier step left in `/work/src`.
@@ -313,18 +313,19 @@ Some come later: what depends on the `actors` configuration when the workflow st
 
 | Field | Actor step |
 |---|---|
-| `inputs.parameters`, `outputs.parameters` (`valueFrom.path`), `outputs.result`, `outputs.exitCode`, `synchronization`, `pendingTimeout` | As for a pod. |
+| `inputs.parameters`, `outputs.parameters` (`valueFrom.path`), `outputs.result`, `outputs.exitCode`, `synchronization`, `pendingTimeout`, `artifactGC`, lifecycle hooks and exit handlers | As for a pod. |
 | `metrics` | As for a pod, but without `{{pod.name}}` and `{{node.taskName}}` (see [Variables](#variables)). |
 | `inputs.artifacts`, `outputs.artifacts`, `archiveLocation` | S3 by pre-signed URL, so no credential enters the actor, and raw input artifacts, whose data is in the workflow. A literal location of another kind, including a raw output, is refused at submit, and an artifact repository of another kind at the workflow's first reconcile. An S3 endpoint that is neither the artifact repository's nor a host in `actors.substrate.egress` is refused, and S3 settings a pre-signed URL cannot honour (see [Limitations](#limitations)) error the node when argo-agent hands the step out. |
 | `archiveLogs` on the template, in `spec`, or in the artifact repository | As for a pod: the step's log is archived as its `main-logs` artifact, S3 only, by pre-signed URL. |
-| `timeout`, `activeDeadlineSeconds`, `spec.activeDeadlineSeconds`, `retryStrategy.backoff.maxDuration` | The earliest is sent with the step as one deadline. The step's processes are stopped at the deadline, and killed 30 seconds later. Time spent `Pending` counts towards `timeout`. |
+| `timeout`, `activeDeadlineSeconds`, `spec.activeDeadlineSeconds`, `retryStrategy.backoff.maxDuration` | The earliest is sent with the step as one deadline. The step's processes are stopped at the deadline, and killed 30 seconds later. Time spent `Pending` counts towards `timeout`, but the template's `activeDeadlineSeconds` counts from when the step is offered to its started actor. Exit handlers ignore `spec.activeDeadlineSeconds`. |
 | `retryStrategy` | As for a pod, except `affinity`, which is refused. Each retry restarts from the state before the first attempt (see [Retries](#retries)). |
 | `argo stop`, `argo terminate`, or a `Stop` or `Terminate` [WorkflowAction](workflow-actions.md) | As for a pod, the node fails at once, and the workflow completes once the step has reported its last outputs and log, or after 60 seconds. `argo stop` interrupts actor steps other than exit handlers, and `argo terminate` all of them. The actor stays busy until its step stops, at most 60 seconds, before a later step, such as an exit handler, runs in it. |
 | `spec.parallelism` | An actor step counts from when its actor is created or claimed for it, so `parallelism` bounds the running actors. |
 | Template `parallelism` on steps and DAG templates | An actor step counts while its node is `Pending` or `Running`, as a pod step does. |
+| `failFast` on steps and DAG templates, and in `dag` | As for a pod. |
 | `daemon`, `sidecars`, `initContainers`, `volumes`, `podSpecPatch`, `nodeSelector`, `affinity`, `tolerations`, `securityContext`, `serviceAccountName`, `executor`, `metadata` and the other pod fields of the template | Refused: an actor has no pod. |
 | `automountServiceAccountToken` | Only `false`: no token enters the actor. |
-| `memoize` | Refused. |
+| `memoize`, `pool`, and `parallelism` and `failFast` on the actor template itself | Refused. |
 | `spec.templateDefaults.actor` | Refused: set actor fields on each template. In the controller's `workflowDefaults` it is ignored, with an error in the controller log and a Warning event on its ConfigMap. |
 | Pod fields of `spec.templateDefaults`, or of `templateDefaults` in the controller's `workflowDefaults`, for example `nodeSelector` | Skipped for actor templates: they apply to the workflow's other templates. |
 | Pod fields of the workflow spec, for example `spec.nodeSelector` or `spec.podGC` | Apply to pod steps and to the workflow's argo-agent pod only. |
@@ -470,7 +471,8 @@ Every key is described in the [`workflow-controller-configmap` reference](workfl
 5. Give the workflow controller Deployment a projected ServiceAccount token with audience `api.ate-system.svc`, and the trust bundle of Agent Substrate's control API, as a projected `ClusterTrustBundle` of signer `servicedns.podcert.ate.dev/identity` with the label `podcert.ate.dev/canarying: live`.
    The workflow controller also gives argo-agent pods the issuer's trust bundle this way.
 6. Push the `argoexec` image to a registry Agent Substrate can pull from, and pin it by digest in `actors.substrate.executorImage`.
-   Without `executorImage`, actors use the workflow controller's executor image (`--executor-image`), which must then be pinned by digest; otherwise actor templates are unavailable, and the node's message says why.
+   Without `executorImage`, actors use the workflow controller's executor image: `--executor-image`, else `executor.image` in the `workflow-controller-configmap`, else `quay.io/argoproj/argoexec:<version>`.
+   It must then be pinned by digest, which that last one is not: if you set none of the three, actor templates are unavailable, and each workflow with one fails with a message that says why.
    The image is used as given: tags are not resolved to digests.
 7. Set `actors` in the `workflow-controller-configmap`:
 
@@ -575,6 +577,7 @@ spec:
       source: print("training")
 ```
 
+A worker selector has at most 10 labels, and a name in `workerPools` must be a DNS label, such as `large`.
 A pool that is not in `workerPools`, or that the workflow's namespace may not pick, fails the workflow when it starts, or, if the annotation is templated, the step that would create the actor.
 An actor stays on the worker pool it was created on: the annotation of a later step on its `key` changes nothing, and a fork runs where its source's template says.
 
@@ -583,11 +586,14 @@ An actor stays on the worker pool it was created on: the annotation of a later s
 * The workflow controller needs `get` on the Service `argo-agents` in each namespace that runs actor steps, which the manifest in [Configuring Agent Substrate](#configuring-agent-substrate) grants and the install manifests do not.
   It needs `create` on Events in the workflow namespaces and in its own namespace, which the install manifests grant.
   It also needs `patch` on `workflowtasksets/status`, which they grant too: without it, a finished step's entry is not removed from the WorkflowTaskSet, and a retry stays `Pending`.
-* argo-agent runs as the workflow's ServiceAccount, which needs the [agent role](https://github.com/argoproj/argo-workflows/blob/main/manifests/quick-start/base/agent-role.yaml): `get`, `list` and `watch` on WorkflowTaskSets, `create`, `get`, `list`, `watch` and `patch` on WorkflowTaskResults, and `get` on the Secret that holds the artifact repository's S3 access keys.
+* argo-agent runs as the workflow's ServiceAccount, which needs the [agent role](https://github.com/argoproj/argo-workflows/blob/main/manifests/quick-start/base/agent-role.yaml): `get`, `list` and `watch` on WorkflowTaskSets, `create`, `get`, `list`, `watch` and `patch` on WorkflowTaskResults, and `get` on every Secret that holds S3 access keys or a session token for an artifact of an actor step.
+  These are the artifact repository's Secret and those of artifacts with an S3 location of their own.
+  That role names only the quick start's Secret, so list yours in it: a step whose Secret argo-agent can't read errors when argo-agent hands it out.
 
 ### Egress
 
 To let actors reach hosts outside the cluster other than the artifact repository's endpoint, for example a model's API, list them in `actors.substrate.egress`.
+List each host once, as a lowercase DNS name, and none under `svc.<clusterDomain>` (`svc.cluster.local` by default).
 Agent Substrate's credential provider needs `get` on the Secrets those rules name, and a grant from each atespace to the namespaces whose Secrets it may read; without it every such request fails with `PermissionDenied`.
 
 An egress rule's `credential` puts a key of a Secret in the workflow's namespace in a request header on its way out, so the credential never enters the actor:
@@ -658,6 +664,8 @@ Egress and security:
 Ordering, retries and forks:
 
 * Steps in one actor run one at a time, and must be ordered.
+  Two steps of the same steps or DAG template that use the same literal `key`, always run, and have no order between them are refused when the workflow is validated.
+  In other cases, for example when the key has a parameter, a step has a `when`, or the DAG has a `target` or a `depends` such as `a.Failed`, the step that starts second fails and is not retried, and which one that is can change from run to run.
 * A step's declared output paths are cleared before it runs, including a file from the image and a directory with everything an earlier step put in it.
 * A step that reuses a key, unordered with an earlier fork of that key, is not refused: what the fork copied depends on timing.
   A retried fork copies its source as it is when the retry starts.
