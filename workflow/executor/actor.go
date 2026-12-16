@@ -45,7 +45,7 @@ type ActorProcessConfig struct {
 	// resolve against it, as in a pool pod's main container.
 	Environ []string
 	// OwnFiles are the executor's own files in the actor, such as its
-	// binary, which no input artifact may replace.
+	// binary, which no input artifact may replace and no output path hold.
 	OwnFiles []string
 }
 
@@ -185,8 +185,10 @@ func (we *WorkflowExecutor) runActorTask(ctx, bgCtx context.Context) error {
 // declares, before the command runs. Steps in one actor share its
 // filesystem, so the path may hold what an earlier step left, and
 // collecting it would report that step's output as this one's. A symbolic
-// link is removed, not what it points to. It refuses a path that is not
-// absolute, or that holds the actor's task directories.
+// link is removed, not what it points to. The directory the command runs
+// in stays, with the directories leading to it, but emptied. It refuses a
+// path that is not absolute, or that holds the actor's task directories or
+// one of the executor's own files.
 func (we *WorkflowExecutor) clearOutputPaths() error {
 	tasks := filepath.Dir(we.paths.actorTaskRoot())
 	for _, out := range maindriver.DeclaredOutputs(&we.Template) {
@@ -194,14 +196,66 @@ func (we *WorkflowExecutor) clearOutputPaths() error {
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("output %s %q: path %s must be absolute in an actor", out.Kind, out.Name, out.Path)
 		}
-		if rel, err := filepath.Rel(p, tasks); err == nil && filepath.IsLocal(rel) {
+		// Only the links to its directory are resolved: a link at the path
+		// itself is what is removed.
+		target := filepath.Join(resolved(filepath.Dir(p)), filepath.Base(p))
+		if holds(target, resolved(tasks)) {
 			return fmt.Errorf("output %s %q: path %s holds the actor's task directories, %s, and is cleared before each step", out.Kind, out.Name, out.Path, tasks)
 		}
-		if err := os.RemoveAll(p); err != nil {
+		if f := we.ownFileIn(target); f != "" {
+			return fmt.Errorf("output %s %q: path %s holds the actor's executor's own file %s, and is cleared before each step", out.Kind, out.Name, out.Path, f)
+		}
+		if err := clearPathExcept(target, we.workingDirsIn(target)); err != nil {
 			return fmt.Errorf("output %s %q: failed to clear what an earlier step left at %s: %w", out.Kind, out.Name, out.Path, err)
 		}
 	}
 	return nil
+}
+
+// clearPathExcept removes path, or if it is a directory that holds any of
+// keep, everything in it but those (emptyDirExcept).
+func clearPathExcept(path string, keep []string) error {
+	if info, err := os.Lstat(path); err == nil && info.IsDir() && len(keep) > 0 {
+		return emptyDirExcept(path, nil, keep)
+	}
+	return os.RemoveAll(path)
+}
+
+// workingDirsIn is where in dir, whose links must be resolved, the task's
+// workingDir and the executor's own working directory are, for those that
+// are in it. The executor's counts even if the task has a workingDir: a
+// later step without one inherits it.
+func (we *WorkflowExecutor) workingDirsIn(dir string) []string {
+	var dirs []string
+	if c := mainContainer(&we.Template); c != nil && c.WorkingDir != "" {
+		if d, ok := locateIn(dir, c.WorkingDir); ok {
+			dirs = append(dirs, d)
+		}
+	}
+	if wd, err := os.Getwd(); err == nil && holds(dir, resolved(wd)) {
+		dirs = append(dirs, resolved(wd))
+	}
+	return dirs
+}
+
+// locateIn is where in dir, whose links must be resolved, path is, if it
+// is in it. It resolves only the links that lead path into dir: those
+// inside dir are cleared with the rest of it, and path need not exist yet.
+func locateIn(dir, path string) (string, bool) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", false
+	}
+	located, found := "", false
+	for rest := "."; ; path, rest = filepath.Dir(path), filepath.Join(filepath.Base(path), rest) {
+		// The outermost directory that is in dir wins.
+		if r, err := filepath.EvalSymlinks(path); err == nil && holds(dir, r) {
+			located, found = filepath.Join(r, rest), true
+		}
+		if path == filepath.Dir(path) {
+			return located, found
+		}
+	}
 }
 
 // checkActorArtifacts fails for an artifact argo-agent didn't give a
@@ -300,6 +354,14 @@ func (we *WorkflowExecutor) runActorMain(ctx context.Context) error {
 	var dir string
 	if c := mainContainer(&we.Template); c != nil {
 		dir = c.WorkingDir
+	}
+	if dir != "" {
+		// As a container runtime does. It belongs to the user the command
+		// runs as, which is the executor's.
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			we.actorTask.noMainOutputs = true
+			return fmt.Errorf("failed to create the working directory %s: %w", dir, err)
+		}
 	}
 	stopWatch := func() {}
 	task := maindriver.Task{

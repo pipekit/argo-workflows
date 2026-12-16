@@ -79,11 +79,8 @@ func (in *actorInput) checkReplaceable() error {
 	if holds(in.target, tasks) || holds(tasks, in.target) {
 		return fmt.Errorf("overlaps the actor's task directories, %s, and is replaced by the artifact", tasks)
 	}
-	for _, f := range in.we.actor.cfg.OwnFiles {
-		// As named too: that can be a link inside target to a file elsewhere.
-		if holds(in.target, resolved(f)) || holds(in.target, filepath.Clean(f)) {
-			return fmt.Errorf("holds the actor's executor's own file %s, and is replaced by the artifact", f)
-		}
+	if f := in.we.ownFileIn(in.target); f != "" {
+		return fmt.Errorf("holds the actor's executor's own file %s, and is replaced by the artifact", f)
 	}
 	for name, loaded := range in.we.actorTask.loadedInputs {
 		if holds(in.target, loaded) {
@@ -91,6 +88,18 @@ func (in *actorInput) checkReplaceable() error {
 		}
 	}
 	return nil
+}
+
+// ownFileIn is one of the executor's own files that is dir or beneath it,
+// or "" if none is. The links to dir must be resolved.
+func (we *WorkflowExecutor) ownFileIn(dir string) string {
+	for _, f := range we.actor.cfg.OwnFiles {
+		// As named too: that can be a link inside dir to a file elsewhere.
+		if holds(dir, resolved(f)) || holds(dir, filepath.Clean(f)) {
+			return f
+		}
+	}
+	return ""
 }
 
 // loadPath is where the artifact is loaded, before replace.

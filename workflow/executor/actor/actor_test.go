@@ -502,6 +502,204 @@ func TestRun_RefusesOutputPathHoldingTasks(t *testing.T) {
 	}
 }
 
+// outputArtifact is an output artifact saved from path to the store's key.
+func outputArtifact(store *fakeStore, name, key, path string) wfv1.Artifact {
+	return wfv1.Artifact{
+		Name: name, Path: path,
+		ArtifactLocation: wfv1.ArtifactLocation{HTTP: &wfv1.HTTPArtifact{URL: store.signedURL(key, time.Now())}},
+	}
+}
+
+// TestRun_OutputPathHoldsWorkingDir checks that clearing an output path
+// keeps the directory the command runs in, also when either is reached
+// through a symbolic link, and still removes everything an earlier step
+// left at the output path.
+func TestRun_OutputPathHoldsWorkingDir(t *testing.T) {
+	agent := newFakeAgent(t)
+	store := newFakeStore(t)
+	startActor(t, agent, time.Second)
+	// Each case's paths are relative to a directory that holds work/stale,
+	// work/src/stale and work/src/sub/stale, all left by an earlier step,
+	// kept/kept, and the links.
+	for i, tc := range []struct {
+		name            string
+		links           map[string]string
+		workingDir, out string
+		want            map[string]string
+	}{
+		{name: "parent", workingDir: "work/src", out: "work", want: map[string]string{"src/mine": "mine\n"}},
+		{name: "same", workingDir: "work/src", out: "work/src", want: map[string]string{"mine": "mine\n"}},
+		{name: "trailing slash", workingDir: "work/src/", out: "work/", want: map[string]string{"src/mine": "mine\n"}},
+		{name: "missing", workingDir: "work/new/dir", out: "work", want: map[string]string{"new/dir/mine": "mine\n"}},
+		{name: "working dir through a link", links: map[string]string{"alias": "work"}, workingDir: "alias/src", out: "work", want: map[string]string{"src/mine": "mine\n"}},
+		{name: "missing working dir through a link", links: map[string]string{"alias": "work"}, workingDir: "alias/new", out: "work", want: map[string]string{"new/mine": "mine\n"}},
+		{name: "output through a link", links: map[string]string{"alias": "."}, workingDir: "work/src", out: "alias/work", want: map[string]string{"src/mine": "mine\n"}},
+		// The links are what an earlier step left at the output path, so they
+		// go, but what they point to stays.
+		{name: "working dir is a link", links: map[string]string{"work/link": "../kept"}, workingDir: "work/link", out: "work", want: map[string]string{"link/mine": "mine\n"}},
+		{name: "output is a link", links: map[string]string{"link": "kept"}, workingDir: "link/src", out: "link", want: map[string]string{"src/mine": "mine\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			for _, f := range []string{"work/stale", "work/src/stale", "work/src/sub/stale", "kept/kept"} {
+				require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(base, f)), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(base, f), []byte("earlier"), 0o600))
+			}
+			for link, to := range tc.links {
+				require.NoError(t, os.Symlink(to, filepath.Join(base, link)))
+			}
+			key := fmt.Sprintf("/out-%d", i)
+			task := shellTask(fmt.Sprintf("wf-%d", i), "echo mine > mine")
+			task.Template.Container.WorkingDir = base + "/" + tc.workingDir
+			task.Template.Outputs.Artifacts = []wfv1.Artifact{outputArtifact(store, "out", key, base+"/"+tc.out)}
+			agent.offers <- task
+
+			got := agent.nextResult(t)
+			require.Equal(t, wfv1.NodeSucceeded, got.result.Phase, got.result.Message)
+			assert.Equal(t, tc.want, tree(t, filepath.Join(base, tc.out)))
+			_, saved := store.object(key)
+			assert.True(t, saved, "the output was not saved")
+			assert.Equal(t, map[string]string{"kept": "earlier"}, tree(t, filepath.Join(base, "kept")))
+		})
+	}
+}
+
+// TestRun_OutputPathInWorkingDir checks that an output path inside the
+// workingDir is cleared, and the rest of the workingDir, which an earlier
+// step on the same key may have prepared for this one, is not.
+func TestRun_OutputPathInWorkingDir(t *testing.T) {
+	agent := newFakeAgent(t)
+	store := newFakeStore(t)
+	startActor(t, agent, time.Second)
+	work := t.TempDir()
+	out := filepath.Join(work, "out")
+	require.NoError(t, os.MkdirAll(out, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(out, "stale"), []byte("earlier"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(work, "source"), []byte("earlier"), 0o600))
+	task := shellTask("wf-1", "mkdir out && cp source out/copy")
+	task.Template.Container.WorkingDir = work
+	task.Template.Outputs.Artifacts = []wfv1.Artifact{outputArtifact(store, "out", "/out", out)}
+	agent.offers <- task
+
+	got := agent.nextResult(t)
+	require.Equal(t, wfv1.NodeSucceeded, got.result.Phase, got.result.Message)
+	assert.Equal(t, map[string]string{"source": "earlier", "out/copy": "earlier"}, tree(t, work))
+}
+
+// TestRun_OutputPathHoldsExecutorsWorkingDir checks that the executor's own
+// working directory, which a command without a workingDir inherits, survives
+// a step whose output path holds it, for that step and for the next one.
+func TestRun_OutputPathHoldsExecutorsWorkingDir(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	work := filepath.Join(base, "work")
+	wd := filepath.Join(work, "src")
+	require.NoError(t, os.MkdirAll(wd, 0o755))
+	t.Chdir(wd)
+	agent := newFakeAgent(t)
+	store := newFakeStore(t)
+	startActor(t, agent, time.Second)
+	for i, workingDir := range []string{"", t.TempDir(), ""} {
+		require.NoError(t, os.WriteFile(filepath.Join(wd, "stale"), []byte("earlier"), 0o600))
+		task := shellTask(fmt.Sprintf("wf-%d", i), `test ! -e "$WD/stale" && echo mine > "$WD/mine" && pwd -P > "$WORK/pwd"`,
+			apiv1.EnvVar{Name: "WD", Value: wd}, apiv1.EnvVar{Name: "WORK", Value: work})
+		task.Template.Container.WorkingDir = workingDir
+		task.Template.Outputs.Artifacts = []wfv1.Artifact{outputArtifact(store, "out", "/out", work)}
+		agent.offers <- task
+
+		got := agent.nextResult(t)
+		require.Equal(t, wfv1.NodeSucceeded, got.result.Phase, got.result.Message)
+		want := wd
+		if workingDir != "" {
+			want, err = filepath.EvalSymlinks(workingDir)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, map[string]string{"src/mine": "mine\n", "pwd": want + "\n"}, tree(t, work))
+	}
+}
+
+// TestRun_RefusesOutputPathHoldingOwnFiles checks that an output path that
+// would clear one of the executor's own files, or its task directories
+// through a symbolic link, is refused before the command runs.
+func TestRun_RefusesOutputPathHoldingOwnFiles(t *testing.T) {
+	agent := newFakeAgent(t)
+	// Everything these paths hold is the test's own, so a broken guard
+	// clears nothing else.
+	holder, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	tasksDir, own := filepath.Join(holder, "actor", "tasks"), filepath.Join(holder, "own", "argoexec")
+	ownLink := filepath.Join(holder, "etc", "cert")
+	for _, dir := range []string{tasksDir, filepath.Dir(own), filepath.Dir(ownLink)} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	require.NoError(t, os.WriteFile(own, []byte("binary"), 0o600))
+	require.NoError(t, os.Symlink(own, ownLink))
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(holder, link))
+	startActorIn(t, agent, time.Second, tasksDir, own, ownLink)
+	marker := filepath.Join(t.TempDir(), "ran")
+	for i, tc := range []struct{ path, message string }{
+		{own, "holds the actor's executor's own file " + own},
+		{filepath.Dir(own), "holds the actor's executor's own file " + own},
+		{filepath.Join(link, "own"), "holds the actor's executor's own file " + own},
+		{filepath.Dir(ownLink), "holds the actor's executor's own file " + ownLink},
+		{filepath.Join(link, "actor"), "holds the actor's task directories"},
+	} {
+		task := shellTask(fmt.Sprintf("wf-%d", i), `touch "$MARKER"`, apiv1.EnvVar{Name: "MARKER", Value: marker})
+		task.Template.Outputs.Parameters = []wfv1.Parameter{{Name: "msg", ValueFrom: &wfv1.ValueFrom{Path: tc.path}}}
+		agent.offers <- task
+
+		got := agent.nextResult(t)
+		assert.Equal(t, wfv1.NodeError, got.result.Phase, tc.path)
+		assert.Contains(t, got.result.Message, tc.message, tc.path)
+		assert.NoFileExists(t, marker, tc.path)
+		assert.FileExists(t, own, tc.path)
+		assert.FileExists(t, ownLink, tc.path)
+		assert.DirExists(t, tasksDir, tc.path)
+	}
+}
+
+// TestRun_CreatesMissingWorkingDir checks that a workingDir that doesn't
+// exist is created, as a container runtime does, also once an input
+// artifact has replaced the directory that held it, and that a step whose
+// workingDir can't be created says so.
+func TestRun_CreatesMissingWorkingDir(t *testing.T) {
+	agent := newFakeAgent(t)
+	store := newFakeStore(t)
+	startActor(t, agent, time.Second)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	task := shellTask("wf-missing", "pwd -P > pwd")
+	dir := filepath.Join(base, "missing", "dir")
+	task.Template.Container.WorkingDir = dir
+	agent.offers <- task
+	got := agent.nextResult(t)
+	require.Equal(t, wfv1.NodeSucceeded, got.result.Phase, got.result.Message)
+	assert.Equal(t, map[string]string{"pwd": dir + "\n"}, tree(t, dir))
+
+	in := filepath.Join(base, "in")
+	require.NoError(t, os.MkdirAll(filepath.Join(in, "src"), 0o755))
+	store.put("/in", tgz(t, map[string]string{"a": "new a", "b": "new b"}))
+	task = shellTask("wf-input", "cp ../a copy")
+	task.Template.Container.WorkingDir = filepath.Join(in, "src")
+	task.Template.Inputs.Artifacts = []wfv1.Artifact{inputArtifact(store, "in", "/in", in, nil)}
+	agent.offers <- task
+	got = agent.nextResult(t)
+	require.Equal(t, wfv1.NodeSucceeded, got.result.Phase, got.result.Message)
+	assert.Equal(t, map[string]string{"a": "new a", "b": "new b", "src/copy": "new a"}, tree(t, in))
+
+	file := filepath.Join(base, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	task = shellTask("wf-file", "true")
+	task.Template.Container.WorkingDir = filepath.Join(file, "dir")
+	agent.offers <- task
+	got = agent.nextResult(t)
+	assert.Equal(t, wfv1.NodeError, got.result.Phase)
+	assert.Contains(t, got.result.Message, "failed to create the working directory "+filepath.Join(file, "dir"))
+}
+
 // fakeStore is an object store reached by pre-signed URL, as S3 is: GET
 // and PUT on any path.
 type fakeStore struct {
