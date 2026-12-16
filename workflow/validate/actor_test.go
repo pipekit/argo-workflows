@@ -139,7 +139,7 @@ var actorPolicyCases = map[string]actorCase{
 		func(wf *wfv1.Workflow) {
 			tmplNamed(wf, "agent").Memoize = &wfv1.Memoize{Key: "k", MaxAge: "1h", Cache: &wfv1.Cache{ConfigMap: &apiv1.LocalObjectReference{Name: "c"}}}
 		},
-		"templates.agent.memoize is not implemented yet for actor templates",
+		"templates.agent.memoize is not supported for actor templates",
 	},
 	"ActorTemplate.env.valueFrom": {
 		func(wf *wfv1.Workflow) {
@@ -310,31 +310,31 @@ func TestActorTemplateChecks(t *testing.T) {
 			func(wf *wfv1.Workflow) {
 				tmplNamed(wf, "agent").Outputs.Artifacts = []wfv1.Artifact{{Name: "report", Path: "/tmp/r", ArtifactLocation: wfv1.ArtifactLocation{GCS: &wfv1.GCSArtifact{Key: "r"}}}}
 			},
-			"templates.agent.outputs.artifacts.report: gcs artifacts are not implemented yet for actor templates; only s3, and raw for inputs, are supported",
+			"templates.agent.outputs.artifacts.report: gcs artifacts are not supported for actor templates; only s3, and raw for inputs, are supported",
 		},
 		"input artifact": {
 			func(wf *wfv1.Workflow) {
 				tmplNamed(wf, "agent").Inputs.Artifacts = []wfv1.Artifact{{Name: "src", Path: "/src", ArtifactLocation: wfv1.ArtifactLocation{Git: &wfv1.GitArtifact{Repo: "https://example.com/r.git"}}}}
 			},
-			"templates.agent.inputs.artifacts.src: git artifacts are not implemented yet for actor templates; only s3, and raw for inputs, are supported",
+			"templates.agent.inputs.artifacts.src: git artifacts are not supported for actor templates; only s3, and raw for inputs, are supported",
 		},
 		"archiveLocation": {
 			func(wf *wfv1.Workflow) {
 				tmplNamed(wf, "agent").ArchiveLocation = &wfv1.ArtifactLocation{Azure: &wfv1.AzureArtifact{Blob: "b"}}
 			},
-			"templates.agent.archiveLocation: azure artifacts are not implemented yet for actor templates; only s3, and raw for inputs, are supported",
+			"templates.agent.archiveLocation: azure artifacts are not supported for actor templates; only s3, and raw for inputs, are supported",
 		},
 		"raw output artifact": {
 			func(wf *wfv1.Workflow) {
 				tmplNamed(wf, "agent").Outputs.Artifacts = []wfv1.Artifact{{Name: "report", Path: "/tmp/r", ArtifactLocation: wfv1.ArtifactLocation{Raw: &wfv1.RawArtifact{Data: "x"}}}}
 			},
-			"templates.agent.outputs.artifacts.report: raw artifacts are not implemented yet for actor templates",
+			"templates.agent.outputs.artifacts.report: raw artifacts are not supported for actor templates",
 		},
 		"http input artifact": {
 			func(wf *wfv1.Workflow) {
 				tmplNamed(wf, "agent").Inputs.Artifacts = []wfv1.Artifact{{Name: "src", Path: "/src", ArtifactLocation: wfv1.ArtifactLocation{HTTP: &wfv1.HTTPArtifact{URL: "http://example.com/x"}}}}
 			},
-			"templates.agent.inputs.artifacts.src: http artifacts are not implemented yet for actor templates",
+			"templates.agent.inputs.artifacts.src: http artifacts are not supported for actor templates",
 		},
 		"output parameter without path": {
 			func(wf *wfv1.Workflow) {
@@ -618,4 +618,78 @@ func TestActorRuntimeChecks(t *testing.T) {
 		tmplNamed(wf, "create").Actor.Command = nil
 		assert.ErrorContains(t, validateActor(t, wf, nil, Opts{ActorRuntime: unconfigured}), "templates.create.actor.command is required")
 	})
+}
+
+// Two steps of one template that write the actor of the same literal key and
+// always both run, with no order between them, are refused: whichever starts
+// second would fail. A pair that may work is never refused.
+func TestActorUnorderedKeys(t *testing.T) {
+	const refusal = `templates.main: "a" and "b" use the same actor.key "repo", and neither runs after the other`
+	steps := func(change func(a, b *wfv1.WorkflowStep)) func(*wfv1.Workflow) {
+		return func(wf *wfv1.Workflow) {
+			group := []wfv1.WorkflowStep{{Name: "a", Template: "agent"}, {Name: "b", Template: "create"}}
+			if change != nil {
+				change(&group[0], &group[1])
+			}
+			tmplNamed(wf, "main").Steps[1].Steps = group
+		}
+	}
+	dag := func(tasks ...wfv1.DAGTask) func(*wfv1.Workflow) {
+		return func(wf *wfv1.Workflow) {
+			main := tmplNamed(wf, "main")
+			main.Steps = nil
+			main.DAG = &wfv1.DAGTemplate{Tasks: append([]wfv1.DAGTask{{Name: "create", Template: "create"}}, tasks...)}
+		}
+	}
+	for name, tc := range map[string]struct {
+		change  func(*wfv1.Workflow)
+		refused bool
+	}{
+		"same step group": {steps(nil), true},
+		"dag depends":     {dag(wfv1.DAGTask{Name: "a", Template: "agent", Depends: "create"}, wfv1.DAGTask{Name: "b", Template: "agent", Depends: "create"}), true},
+		"dag dependencies": {dag(wfv1.DAGTask{Name: "a", Template: "agent", Dependencies: []string{"create"}},
+			wfv1.DAGTask{Name: "b", Template: "agent", Dependencies: []string{"create"}}), true},
+
+		"ordered dag": {dag(wfv1.DAGTask{Name: "a", Template: "agent", Depends: "create"}, wfv1.DAGTask{Name: "b", Template: "agent", Depends: "a"}), false},
+		"ordered through another task": {dag(wfv1.DAGTask{Name: "a", Template: "agent", Depends: "create"},
+			wfv1.DAGTask{Name: "other", Template: "other", Depends: "a"}, wfv1.DAGTask{Name: "b", Template: "agent", Depends: "create && other"}), false},
+		"exclusive depends": {dag(wfv1.DAGTask{Name: "a", Template: "agent", Depends: "create.Succeeded"}, wfv1.DAGTask{Name: "b", Template: "agent", Depends: "create.Failed"}), false},
+		"dag when":          {dag(wfv1.DAGTask{Name: "a", Template: "agent", Depends: "create", When: "false"}, wfv1.DAGTask{Name: "b", Template: "agent", Depends: "create"}), false},
+		"dag target": {func(wf *wfv1.Workflow) {
+			dag(wfv1.DAGTask{Name: "a", Template: "agent", Depends: "create"}, wfv1.DAGTask{Name: "b", Template: "agent", Depends: "create"})(wf)
+			tmplNamed(wf, "main").DAG.Target = "a"
+		}, false},
+		"dag continueOn": {dag(wfv1.DAGTask{Name: "a", Template: "agent", Dependencies: []string{"create"}, ContinueOn: &wfv1.ContinueOn{Failed: true}},
+			wfv1.DAGTask{Name: "b", Template: "agent", Dependencies: []string{"create"}}), false},
+		"step when":       {steps(func(a, _ *wfv1.WorkflowStep) { a.When = "false" }), false},
+		"step loop":       {steps(func(a, _ *wfv1.WorkflowStep) { a.WithItems = []wfv1.Item{{Value: []byte(`"x"`)}} }), false},
+		"step continueOn": {steps(func(a, _ *wfv1.WorkflowStep) { a.ContinueOn = &wfv1.ContinueOn{Failed: true} }), false},
+		"different keys": {func(wf *wfv1.Workflow) {
+			steps(nil)(wf)
+			tmplNamed(wf, "create").Actor.Key = "other"
+		}, false},
+		"parameter in the key": {func(wf *wfv1.Workflow) {
+			steps(nil)(wf)
+			wf.Spec.Arguments.Parameters = []wfv1.Parameter{{Name: "k", Value: wfv1.AnyStringPtr("x")}}
+			tmplNamed(wf, "agent").Actor.Key = "{{workflow.parameters.k}}"
+			tmplNamed(wf, "create").Actor.Key = "{{workflow.parameters.k}}"
+		}, false},
+		"readers": {func(wf *wfv1.Workflow) {
+			steps(nil)(wf)
+			tmplNamed(wf, "main").Steps[1].Steps[1].Template = "agent"
+			tmplNamed(wf, "agent").Actor = &wfv1.ActorTemplate{ForkFrom: "repo", Command: []string{"true"}}
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wf := actorWorkflow()
+			wf.Spec.Templates = append(wf.Spec.Templates, wfv1.Template{Name: "other", Actor: &wfv1.ActorTemplate{Image: actorImage, Command: []string{"true"}}})
+			tc.change(wf)
+			err := validateActor(t, wf, nil, submitOpts())
+			if tc.refused {
+				require.ErrorContains(t, err, refusal)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package validate
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"slices"
@@ -130,7 +131,7 @@ func (tctx *templateValidationCtx) recordTemplate(tmpl *wfv1.Template) {
 }
 
 // validateActorTemplate checks an actor template as written: the choices it
-// makes first, then what is not implemented yet, then what depends on the
+// makes first, then what is not supported, then what depends on the
 // controller's configuration.
 func (tctx *templateValidationCtx) validateActorTemplate(tmpl *wfv1.Template) error {
 	for _, check := range []func(*wfv1.Template) error{
@@ -288,7 +289,7 @@ func checkActorNotImplemented(tmpl *wfv1.Template) error {
 		}
 	}
 	if tmpl.Memoize != nil {
-		return errors.Errorf(errors.CodeBadRequest, "%s.memoize is not implemented yet for actor templates", prefix)
+		return errors.Errorf(errors.CodeBadRequest, "%s.memoize is not supported for actor templates", prefix)
 	}
 	return nil
 }
@@ -301,7 +302,7 @@ func checkActorArtifactKind(path string, l *wfv1.ArtifactLocation) error {
 	if kind == "" || kind == "s3" {
 		return nil
 	}
-	return errors.Errorf(errors.CodeBadRequest, "%s: %s artifacts are not implemented yet for actor templates; only s3, and raw for inputs, are supported", path, kind)
+	return errors.Errorf(errors.CodeBadRequest, "%s: %s artifacts are not supported for actor templates; only s3, and raw for inputs, are supported", path, kind)
 }
 
 // checkActorRuntime runs the checks that depend on the controller's actor
@@ -374,11 +375,70 @@ func (tctx *templateValidationCtx) checkActorPool(tmpl *wfv1.Template, namespace
 	if pool == "" || isTemplated(pool) || slices.Contains(allowed, pool) {
 		return nil
 	}
-	may := "no named worker pool"
-	if len(allowed) > 0 {
-		may = strings.Join(allowed, ", ")
+	return errors.Errorf(errors.CodeBadRequest, "templates.%s: worker pool %q (%s) is not one that namespace %q may use: it may use %s, in actors.substrate.workerPools", tmpl.Name, pool, common.AnnotationKeyActorPool, namespace, config.WorkerPoolsHint(allowed))
+}
+
+// Two steps that write the actor of one key must be ordered, or whichever
+// starts second fails (checkActorOrder in the controller). checkStepActorKeys
+// and checkDAGActorKeys refuse two direct steps of a template that break this
+// in every run of the template, which the controller would otherwise find only
+// once the first has run. What may work is left to the controller: a key with
+// a parameter, a step with a condition or a loop, one whose failure is
+// tolerated, and steps of nested templates.
+
+// certainActorKey is the literal key of the actor a step of tmpl writes, or ""
+// if it has none, or if the step may not run once or may fail harmlessly.
+func certainActorKey(tmpl *wfv1.Template, when string, loops bool, continueOn *wfv1.ContinueOn) string {
+	if tmpl == nil || tmpl.Actor == nil || isTemplated(tmpl.Actor.Key) || when != "" || loops || continueOn != nil {
+		return ""
 	}
-	return errors.Errorf(errors.CodeBadRequest, "templates.%s: worker pool %q (%s) is not one that namespace %q may use: it may use %s, in actors.substrate.workerPools", tmpl.Name, pool, common.AnnotationKeyActorPool, namespace, may)
+	return tmpl.Actor.Key
+}
+
+func unorderedActorKeyError(tmplName, a, b, key string) error {
+	return errors.Errorf(errors.CodeBadRequest, "templates.%s: %q and %q use the same actor.key %q, and neither runs after the other: order them by depends or by steps order, or use actor.forkFrom for a step that only reads the actor", tmplName, a, b, key)
+}
+
+// checkStepActorKeys refuses two steps of one step group that write one key.
+func checkStepActorKeys(tmplName string, group []wfv1.WorkflowStep, resolved map[string]*wfv1.Template) error {
+	writers := map[string]string{}
+	for _, step := range group {
+		key := certainActorKey(resolved[step.Name], step.When, step.ShouldExpand(), step.ContinueOn)
+		if key == "" {
+			continue
+		}
+		if other, ok := writers[key]; ok {
+			return unorderedActorKeyError(tmplName, other, step.Name, key)
+		}
+		writers[key] = step.Name
+	}
+	return nil
+}
+
+// checkDAGActorKeys refuses two tasks that write one key when neither depends
+// on the other. It checks only a DAG that runs all its tasks or fails: with a
+// target, continueOn, or a depends on more than tasks having succeeded, two
+// tasks may exclude each other, or one's failure be handled.
+func checkDAGActorKeys(ctx context.Context, tmpl *wfv1.Template, dctx *dagValidationContext, resolved map[string]*wfv1.Template) error {
+	if tmpl.DAG.Target != "" || slices.ContainsFunc(tmpl.DAG.Tasks, func(t wfv1.DAGTask) bool {
+		return t.ContinueOn != nil || strings.ContainsAny(t.Depends, ".|!")
+	}) {
+		return nil
+	}
+	writers := map[string][]string{}
+	for _, task := range tmpl.DAG.Tasks {
+		key := certainActorKey(resolved[task.Name], task.When, task.ShouldExpand(), nil)
+		if key == "" {
+			continue
+		}
+		for _, other := range writers[key] {
+			if !slices.Contains(common.GetTaskAncestry(ctx, dctx, task.Name), other) && !slices.Contains(common.GetTaskAncestry(ctx, dctx, other), task.Name) {
+				return unorderedActorKeyError(tmpl.Name, other, task.Name, key)
+			}
+		}
+		writers[key] = append(writers[key], task.Name)
+	}
+	return nil
 }
 
 // validateActorSteps runs the checks that need every template the workflow

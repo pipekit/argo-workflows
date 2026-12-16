@@ -1182,6 +1182,9 @@ func (tctx *templateValidationCtx) validateSteps(ctx context.Context, scope map[
 				return errors.Errorf(errors.CodeBadRequest, "templates.%s.steps[%d].%s %s", tmpl.Name, i, step.Name, err.Error())
 			}
 		}
+		if err := checkStepActorKeys(tmpl.Name, stepGroup.Steps, resolvedTemplates); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1561,6 +1564,9 @@ func (tctx *templateValidationCtx) validateDAG(ctx context.Context, scope map[st
 		return errors.Errorf(errors.CodeBadRequest, "templates.%s.targets %s", tmpl.Name, err.Error())
 	}
 	if err = validateDAGTargets(tmpl, dagValidationCtx.tasks); err != nil {
+		return err
+	}
+	if err = checkDAGActorKeys(ctx, tmpl, dagValidationCtx, resolvedTemplates); err != nil {
 		return err
 	}
 
