@@ -120,6 +120,7 @@ var actorFieldPolicies = map[string]actorFieldPolicy{
 	"WorkflowSpec.volumeClaimTemplates":         allowed(),
 	"WorkflowSpec.parallelism":                  allowed(),
 	"WorkflowSpec.artifactRepositoryRef":        allowed(), // s3 only, checked once resolved
+	"WorkflowSpec.startSuspended":               allowed(),
 	"WorkflowSpec.suspend":                      allowed(),
 	"WorkflowSpec.nodeSelector":                 allowed(),
 	"WorkflowSpec.affinity":                     allowed(),
