@@ -98,7 +98,7 @@ func (f taskFailure) Unwrap() error { return f.error }
 // cleared. Main is between tasks whenever one is prepared, so nothing
 // removed is in use.
 func (we *WorkflowExecutor) clearPool() error {
-	return errors.Join(we.wipeEmptyDirs(), clearPoolDirs(we.paths.taskPool().poolDirs(), filepath.Base(we.paths.VarRunArgo)))
+	return errors.Join(we.wipeEmptyDirs(), clearPoolDirs(we.paths.taskPool().dirs(), filepath.Base(we.paths.VarRunArgo)))
 }
 
 // clearPoolForTask clears the pool before the task (clearPool). If it
@@ -136,7 +136,7 @@ func (we *WorkflowExecutor) afterPoolTask(ctx context.Context, err error) error 
 // emptyDir volumes are a task's to know of (TaskConfig.EmptyDirs), so each
 // task's clearPool wipes them.
 func ClearPool(base TaskPaths) error {
-	return clearPoolDirs(base.poolShared().poolDirs(), "")
+	return clearPoolDirs(base.poolShared().dirs(), "")
 }
 
 // clearPoolDirs removes everything in a pool pod's shared directories, the
@@ -371,7 +371,7 @@ func (we *WorkflowExecutor) removePoolTask() error {
 		return nil
 	}
 	var errs []error
-	for _, dir := range we.paths.poolDirs() {
+	for _, dir := range we.paths.dirs() {
 		if err := os.RemoveAll(dir); err != nil {
 			errs = append(errs, fmt.Errorf("failed to remove %s: %w", dir, err))
 		}

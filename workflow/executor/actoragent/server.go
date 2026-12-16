@@ -267,34 +267,34 @@ func (s *Server) waitParam(r *http.Request) (time.Duration, error) {
 	return min(wait, maxWait), nil
 }
 
-// task answers the caller's long poll for its next task.
-func (s *Server) task(w http.ResponseWriter, r *http.Request, caller identity) error {
+// poll holds the long poll r until answer has answered it, running answer
+// now and on every change to the store. Once the wait is over, it answers
+// that there is no content (204).
+func (s *Server) poll(w http.ResponseWriter, r *http.Request, answer func() (bool, error)) error {
 	wait, err := s.waitParam(r)
 	if err != nil {
 		return err
 	}
-	ctx := r.Context()
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	for {
-		changed := s.store.next()
-		task, err := s.nextTask(ctx, caller)
-		if err != nil {
-			return err
-		}
-		if task != nil {
-			logging.RequireLoggerFromContext(ctx).WithField("nodeID", task.NodeID).Info(ctx, "Handed a task out")
-			return writeJSON(w, task)
-		}
-		select {
-		case <-changed:
-		case <-timer.C:
-			w.WriteHeader(http.StatusNoContent)
-			return nil
-		case <-ctx.Done():
-			return nil
-		}
+	ctx, cancel := context.WithTimeout(r.Context(), wait)
+	defer cancel()
+	answered, err := s.store.changes.Wait(ctx, answer)
+	if !answered && err == nil && r.Context().Err() == nil {
+		w.WriteHeader(http.StatusNoContent)
 	}
+	return err
+}
+
+// task answers the caller's long poll for its next task.
+func (s *Server) task(w http.ResponseWriter, r *http.Request, caller identity) error {
+	ctx := r.Context()
+	return s.poll(w, r, func() (bool, error) {
+		task, err := s.nextTask(ctx, caller)
+		if err != nil || task == nil {
+			return false, err
+		}
+		logging.RequireLoggerFromContext(ctx).WithField("nodeID", task.NodeID).Info(ctx, "Handed a task out")
+		return true, writeJSON(w, task)
+	})
 }
 
 // offers are the node IDs of the tasks on offer to the actor: dispatched to
@@ -502,32 +502,17 @@ func (s *Server) progress(w http.ResponseWriter, r *http.Request, caller identit
 // found (404). The executor treats both as interrupted. A poll that ends
 // with the task still on offer has no content (204).
 func (s *Server) control(w http.ResponseWriter, r *http.Request, caller identity) error {
-	wait, err := s.waitParam(r)
-	if err != nil {
-		return err
-	}
-	ctx := r.Context()
 	nodeID := r.PathValue("nodeID")
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	for {
-		changed := s.store.next()
+	return s.poll(w, r, func() (bool, error) {
 		at, _, ok := s.store.dispatched(nodeID)
 		switch {
 		case !ok:
-			return refuse(http.StatusGone, "task %s is no longer on offer", nodeID)
+			return false, refuse(http.StatusGone, "task %s is no longer on offer", nodeID)
 		case !caller.owns(at):
-			return refuse(http.StatusNotFound, "task %s is not actor %s's", nodeID, caller.name)
+			return false, refuse(http.StatusNotFound, "task %s is not actor %s's", nodeID, caller.name)
 		}
-		select {
-		case <-changed:
-		case <-timer.C:
-			w.WriteHeader(http.StatusNoContent)
-			return nil
-		case <-ctx.Done():
-			return nil
-		}
-	}
+		return false, nil
+	})
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {

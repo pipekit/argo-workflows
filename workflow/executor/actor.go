@@ -315,7 +315,7 @@ func (we *WorkflowExecutor) createActorTask() error {
 	if err := we.removeActorTask(); err != nil {
 		return err
 	}
-	for _, dir := range append(we.paths.actorDirs(), we.paths.ContainerDir(common.MainContainerName)) {
+	for _, dir := range append(we.paths.dirs(), we.paths.ContainerDir(common.MainContainerName)) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("failed to create %s: %w", dir, err)
 		}

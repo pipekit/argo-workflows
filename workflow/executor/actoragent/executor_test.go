@@ -58,7 +58,7 @@ func (h *harness) startExecutor(actorName string) {
 		executor.ProcessConfig{
 			TerminationGracePeriod: time.Second,
 			TaskResultRetryTimeout: 500 * time.Millisecond,
-			Actor:                  executor.ActorProcessConfig{Environ: []string{"PATH=/usr/bin:/bin"}},
+			Actor:                  executor.ActorProcessConfig{Environ: []string{"PATH=" + os.Getenv("PATH")}},
 		})
 	require.NoError(h.t, err)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")

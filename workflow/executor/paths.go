@@ -103,11 +103,11 @@ func (p TaskPaths) taskPool() TaskPaths {
 	}
 }
 
-// poolDirs lists p's VarRunArgo, InputArtifacts, Staging and Scratch. For
+// dirs lists p's VarRunArgo, InputArtifacts, Staging and Scratch. For
 // a pool pod's shared directories (poolShared) they are the directories its
 // tasks each have one of their own beneath, the pool directory first; for
-// one of its tasks, the task's own.
-func (p TaskPaths) poolDirs() []string {
+// one of its tasks, or an actor's task, the task's own.
+func (p TaskPaths) dirs() []string {
 	return []string{p.VarRunArgo, p.InputArtifacts, p.Staging, p.Scratch}
 }
 
@@ -143,9 +143,4 @@ func ActorTaskPaths(base, task string) (TaskPaths, error) {
 // are all beneath.
 func (p TaskPaths) actorTaskRoot() string {
 	return filepath.Dir(p.VarRunArgo)
-}
-
-// actorDirs lists an actor's task's own directories.
-func (p TaskPaths) actorDirs() []string {
-	return []string{p.VarRunArgo, p.InputArtifacts, p.Staging, p.Scratch}
 }

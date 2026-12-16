@@ -34,12 +34,12 @@ func TestKubeCompleteIsOneTestedPatch(t *testing.T) {
 	require.Len(t, actions, 1)
 	patch, ok := actions[0].(k8stesting.PatchAction)
 	require.True(t, ok)
-	var ops []jsonPatchOp
+	var ops []JSONPatchOp
 	require.NoError(t, json.Unmarshal(patch.GetPatch(), &ops))
 	require.GreaterOrEqual(t, len(ops), 2)
-	assert.Equal(t, jsonPatchOp{Op: "test", Path: "/metadata/labels/workflows.argoproj.io~1worker-pod-uid", Value: "worker-a-uid"}, ops[0])
-	assert.Equal(t, jsonPatchOp{Op: "test", Path: "/metadata/uid", Value: string(h.Claim().UID)}, ops[1])
-	assert.Contains(t, ops, jsonPatchOp{Op: "add", Path: "/metadata/labels/workflows.argoproj.io~1report-outputs-completed", Value: "true"})
+	assert.Equal(t, JSONPatchOp{Op: "test", Path: "/metadata/labels/workflows.argoproj.io~1worker-pod-uid", Value: "worker-a-uid"}, ops[0])
+	assert.Equal(t, JSONPatchOp{Op: "test", Path: "/metadata/uid", Value: string(h.Claim().UID)}, ops[1])
+	assert.Contains(t, ops, JSONPatchOp{Op: "add", Path: "/metadata/labels/workflows.argoproj.io~1report-outputs-completed", Value: "true"})
 }
 
 func TestKubeCompleteNeverRecreatesTheResult(t *testing.T) {

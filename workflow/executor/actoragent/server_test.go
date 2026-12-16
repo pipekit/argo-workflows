@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
+	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -235,6 +237,11 @@ func TestTokenChecks(t *testing.T) {
 			c.issuer = other.url()
 			return other.token(t, c)
 		}, http.StatusUnauthorized, "not valid"},
+		{"another issuer, the right key", func() string {
+			c := valid
+			c.issuer = other.url()
+			return h.issuer.token(t, c)
+		}, http.StatusUnauthorized, "issued by a different provider"},
 		{"another issuer's key", func() string { return other.token(t, valid) }, http.StatusUnauthorized, "not valid"},
 		{"expired", func() string {
 			c := valid
@@ -254,6 +261,72 @@ func TestTokenChecks(t *testing.T) {
 			assert.Contains(t, resp.body, tt.msg)
 		})
 	}
+}
+
+// serve answers a request of actor a-1 in the test's own goroutine.
+func (h *harness) serve(method, path, body string) *httptest.ResponseRecorder {
+	h.t.Helper()
+	req := httptest.NewRequestWithContext(h.ctx, method, path, strings.NewReader(body))
+	req.Header.Set(actor.ProtocolHeader, actor.ProtocolVersion)
+	req.Header.Set("Authorization", "Bearer "+h.token("a-1"))
+	w := httptest.NewRecorder()
+	h.server.Handler().ServeHTTP(w, req)
+	return w
+}
+
+// TestIssuerUnreachable checks that a token that can't be checked yet is
+// answered 503, which the executor tries again, not refused.
+func TestIssuerUnreachable(t *testing.T) {
+	h := newHarness(t, taskSet(nil))
+	down := newTestIssuer(t)
+	down.server.Close()
+	auth, err := newJWTAuthenticator(down.url(), down.trustBundle, testAudience)
+	require.NoError(t, err)
+	h.server.auth = auth
+	w := h.serve(http.MethodGet, actor.TaskPath, "")
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Contains(t, w.Body.String(), "failed to discover the actor token issuer's keys")
+}
+
+// TestRequestTooLarge checks that argo-agent reads no more of a request
+// than actor.MaxBodyBytes.
+func TestRequestTooLarge(t *testing.T) {
+	h := newHarness(t, taskSet(map[string]string{"wf-1": "a-1"}))
+	_, _ = h.nextTask("a-1", time.Second)
+	body := `{"result":{"phase":"Succeeded","message":"` + strings.Repeat("x", actor.MaxBodyBytes) + `"}}`
+	w := h.serve(http.MethodPut, taskPath(actor.ResultPath, "wf-1"), body)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	assert.False(t, completed(h.result("wf-1")))
+}
+
+// TestLongPollWaitCapped checks that no executor can have a long poll held
+// longer than maxWait.
+func TestLongPollWaitCapped(t *testing.T) {
+	for asked, want := range map[string]time.Duration{"": 0, "30s": 30 * time.Second, "1h": maxWait} {
+		wait, err := (&Server{}).waitParam(httptest.NewRequestWithContext(t.Context(), http.MethodGet, actor.TaskPath+"?"+actor.WaitParam+"="+asked, nil))
+		require.NoError(t, err)
+		assert.Equal(t, want, wait)
+	}
+}
+
+// TestReplacedResultNotWritten checks that a result written for one task
+// result leaves alone another one that has since taken its name.
+func TestReplacedResultNotWritten(t *testing.T) {
+	h := newHarness(t, taskSet(nil), existingResult("wf-1", false))
+	results := h.client.Tracker()
+	// As the API server, report a failed test as Invalid.
+	h.client.PrependReactor("patch", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		handled, obj, err := k8stesting.ObjectReaction(results)(action)
+		if err != nil {
+			err = apierr.NewInvalid(wfv1.SchemeGroupVersion.WithKind("WorkflowTaskResult").GroupKind(), "wf-1", nil)
+		}
+		return handled, obj, err
+	})
+	succeeded := wfv1.NodeResult{Phase: wfv1.NodeSucceeded}
+	require.ErrorIs(t, h.server.store.patchResult(h.ctx, "wf-1", "uid-replaced", succeeded, true), errStale)
+	assert.False(t, completed(h.result("wf-1")))
+	require.NoError(t, h.server.store.patchResult(h.ctx, "wf-1", "uid-wf-1", succeeded, true))
+	assert.True(t, completed(h.result("wf-1")))
 }
 
 func TestProtocolVersionChecked(t *testing.T) {

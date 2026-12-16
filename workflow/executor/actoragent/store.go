@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 
 	apierr "k8s.io/apimachinery/pkg/api/errors"
@@ -22,6 +21,7 @@ import (
 	"github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned"
 	informerutil "github.com/argoproj/argo-workflows/v4/util/informer"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
+	"github.com/argoproj/argo-workflows/v4/workflow/dispatch"
 )
 
 // errStale is a write refused because the task's result is no longer the
@@ -38,16 +38,14 @@ type store struct {
 	workflowName string
 	taskSets     cache.SharedIndexInformer
 	results      cache.SharedIndexInformer
-
-	mu sync.Mutex
-	// changed is closed and replaced on every event.
-	changed chan struct{}
+	// changes wakes the long polls on every event.
+	changes dispatch.Changes
 }
 
 // newStore returns the store of the workflow's task set and results.
 // onWatch, if set, is called once each informer's watch has started.
 func newStore(client versioned.Interface, namespace, workflowName string, onWatch func()) *store {
-	s := &store{client: client, namespace: namespace, workflowName: workflowName, changed: make(chan struct{})}
+	s := &store{client: client, namespace: namespace, workflowName: workflowName}
 	taskSets := client.ArgoprojV1alpha1().WorkflowTaskSets(namespace)
 	results := client.ArgoprojV1alpha1().WorkflowTaskResults(namespace)
 	// The workflow's task set has the workflow's name; its results carry its
@@ -95,9 +93,9 @@ func (s *store) informer(
 	informer.SetTransform(informerutil.StripManagedFields)
 	//nolint:errcheck // the error only happens if the informer was stopped, and it hasn't even started
 	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(any) { s.wake() },
-		UpdateFunc: func(any, any) { s.wake() },
-		DeleteFunc: func(any) { s.wake() },
+		AddFunc:    func(any) { s.changes.Wake() },
+		UpdateFunc: func(any, any) { s.changes.Wake() },
+		DeleteFunc: func(any) { s.changes.Wake() },
 	})
 	return informer
 }
@@ -111,22 +109,6 @@ func (s *store) run(ctx context.Context) error {
 		return fmt.Errorf("failed to read the workflow's task set and task results: %w", ctx.Err())
 	}
 	return nil
-}
-
-func (s *store) wake() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	close(s.changed)
-	s.changed = make(chan struct{})
-}
-
-// next returns a channel closed on the next change to the task set or a
-// result. Take it before reading the caches, so a change while reading
-// isn't missed.
-func (s *store) next() <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.changed
 }
 
 // taskSet is the workflow's cached task set, or nil.
@@ -253,40 +235,28 @@ func (s *store) getResult(ctx context.Context, nodeID string) (*wfv1.WorkflowTas
 	return s.client.ArgoprojV1alpha1().WorkflowTaskResults(s.namespace).Get(ctx, nodeID, metav1.GetOptions{})
 }
 
-type jsonPatchOp struct {
-	Op    string `json:"op"`
-	Path  string `json:"path"`
-	Value any    `json:"value"`
-}
-
-var jsonPointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
-
-func labelPath(key string) string {
-	return "/metadata/labels/" + jsonPointerEscaper.Replace(key)
-}
-
 // patchResult writes to the task result with the uid, only while it is
 // incomplete: the patch tests both first, so a result completed or
 // replaced since it was read is left alone and errStale returned. It
 // completes the result if complete is set, and writes the fields of r that
 // are set: phase, message, outputs and progress.
 func (s *store) patchResult(ctx context.Context, nodeID string, uid types.UID, r wfv1.NodeResult, complete bool) error {
-	ops := []jsonPatchOp{{Op: "test", Path: labelPath(common.LabelKeyReportOutputsCompleted), Value: "false"}}
+	ops := []dispatch.JSONPatchOp{{Op: "test", Path: dispatch.LabelPath(common.LabelKeyReportOutputsCompleted), Value: "false"}}
 	if uid != "" {
-		ops = append(ops, jsonPatchOp{Op: "test", Path: "/metadata/uid", Value: string(uid)})
+		ops = append(ops, dispatch.JSONPatchOp{Op: "test", Path: "/metadata/uid", Value: string(uid)})
 	}
 	if complete {
 		ops = append(ops,
-			jsonPatchOp{Op: "add", Path: labelPath(common.LabelKeyReportOutputsCompleted), Value: "true"},
-			jsonPatchOp{Op: "add", Path: "/phase", Value: r.Phase},
-			jsonPatchOp{Op: "add", Path: "/message", Value: r.Message},
+			dispatch.JSONPatchOp{Op: "add", Path: dispatch.LabelPath(common.LabelKeyReportOutputsCompleted), Value: "true"},
+			dispatch.JSONPatchOp{Op: "add", Path: "/phase", Value: r.Phase},
+			dispatch.JSONPatchOp{Op: "add", Path: "/message", Value: r.Message},
 		)
 	}
 	if r.Outputs != nil {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: "/outputs", Value: r.Outputs})
+		ops = append(ops, dispatch.JSONPatchOp{Op: "add", Path: "/outputs", Value: r.Outputs})
 	}
 	if r.Progress != "" {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: "/progress", Value: r.Progress})
+		ops = append(ops, dispatch.JSONPatchOp{Op: "add", Path: "/progress", Value: r.Progress})
 	}
 	data, err := json.Marshal(ops)
 	if err != nil {
