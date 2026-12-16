@@ -64,7 +64,7 @@ func refuseLostActorState(wf *wfv1.Workflow, plan resetPlan) error {
 func usedActorKey(wf *wfv1.Workflow, node wfv1.NodeStatus) string {
 	if node.Type != wfv1.NodeTypeActor {
 		// A placeholder's workflow has no record of the actor.
-		tmpl := wf.GetTemplateFromSnapshot(wf.GetNodeTemplateKey(&node))
+		tmpl := nodeTemplate(wf, node)
 		if tmpl == nil || tmpl.Actor == nil {
 			return unknownActorKey
 		}
@@ -141,19 +141,7 @@ func (s *actorKeySearch) call(label, nodeName, scope string, task wfv1.DAGTask) 
 	if a := tmpl.Actor; a != nil && (actorKeysMayMatch(a.Key, s.key) || actorKeysMayMatch(a.ForkFrom, s.key)) {
 		return label
 	}
-	var tasks []wfv1.DAGTask
-	if tmpl.DAG != nil {
-		tasks = tmpl.DAG.Tasks
-	}
-	for i, group := range tmpl.Steps {
-		for _, step := range group.Steps {
-			tasks = append(tasks, wfv1.DAGTask{
-				Name: fmt.Sprintf("[%d].%s", i, step.Name), Template: step.Template, Inline: step.Inline, TemplateRef: step.TemplateRef, Hooks: step.Hooks,
-				OnExit: step.OnExit, //nolint:staticcheck // OnExit is deprecated but still honored for backward compatibility
-			})
-		}
-	}
-	for _, t := range tasks {
+	for _, t := range childTasks(tmpl) {
 		name := t.Name[strings.LastIndex(t.Name, ".")+1:] // a step's, without its group
 		if user := s.call(fmt.Sprintf("step %q", name), dag.TaskNodeName(nodeName, t.Name), scope, t); user != "" {
 			return user

@@ -1,7 +1,6 @@
 package util
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -236,11 +235,7 @@ func TestFormulateResubmitWorkflowMemoizedTwice(t *testing.T) {
 			wf := resubmitted(t, inline)
 			wf.Spec.Templates[0].Steps[2].Steps[0].Template = "keyed"
 			_, err = FormulateResubmitWorkflow(ctx, wf, true, nil)
-			key := "k"
-			if inline {
-				key = unknownActorKey // an inline template can't be looked up from its node
-			}
-			assertBadRequest(t, err, fmt.Sprintf(`re-using actor step "a" would lose the state of its actor key %q, which step "c"`, key)+keptRefusalEnd)
+			assertBadRequest(t, err, keptRefusalStart+`step "c"`+keptRefusalEnd)
 		})
 	}
 

@@ -2,11 +2,13 @@ package util
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/argoproj/argo-workflows/v4/errors"
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	"github.com/argoproj/argo-workflows/v4/workflow/controller/dag"
 )
 
 // refuseActorRerun refuses an argo retry or argo resubmit --memoized whose
@@ -68,17 +70,57 @@ func ActorStepName(nodes wfv1.Nodes, node *wfv1.NodeStatus) string {
 	return node.Name
 }
 
-// usesSharedActor reports whether node's actor template has key or forkFrom.
-// When the template is not in the workflow's snapshot, it falls back to
-// whether the node's actor is recorded with a key.
+// usesSharedActor reports whether node's actor template has key or forkFrom,
+// or can't be found, so may have one.
 func usesSharedActor(wf *wfv1.Workflow, node wfv1.NodeStatus) bool {
-	if tmpl := wf.GetTemplateFromSnapshot(wf.GetNodeTemplateKey(&node)); tmpl != nil && tmpl.Actor != nil {
-		return tmpl.Actor.Key != "" || tmpl.Actor.ForkFrom != ""
+	tmpl := nodeTemplate(wf, node)
+	return tmpl == nil || tmpl.Actor == nil || tmpl.Actor.Key != "" || tmpl.Actor.ForkFrom != ""
+}
+
+// nodeTemplate returns the template node ran, or nil if the workflow doesn't
+// have it. An inline template has no name to look it up by, so it is taken
+// from the step or DAG task of the node's boundary that the node is named after.
+func nodeTemplate(wf *wfv1.Workflow, node wfv1.NodeStatus) *wfv1.Template {
+	if tmpl := wf.GetTemplateFromSnapshot(wf.GetNodeTemplateKey(&node)); tmpl != nil {
+		return tmpl
 	}
-	if node.ActorTask == nil {
-		return false
+	boundary, ok := wf.Status.Nodes[node.BoundaryID]
+	if !ok {
+		return nil
 	}
-	return slices.ContainsFunc(wf.Status.Actors, func(actor wfv1.ActorStatus) bool {
-		return actor.Name == node.ActorTask.ActorName && actor.Key != ""
-	})
+	// A loop's item or a retry's attempt follows the task's name in brackets.
+	taskName, _, _ := strings.Cut(strings.TrimPrefix(node.Name, boundary.Name), "(")
+	for _, task := range childTasks(nodeTemplate(wf, boundary)) {
+		if dag.TaskNodeName("", task.Name) == taskName {
+			return task.Inline
+		}
+	}
+	return nil
+}
+
+// childTasks returns the DAG tasks of tmpl, or its steps as DAG tasks, named
+// as their nodes are.
+func childTasks(tmpl *wfv1.Template) []wfv1.DAGTask {
+	if tmpl == nil {
+		return nil
+	}
+	var tasks []wfv1.DAGTask
+	if tmpl.DAG != nil {
+		tasks = tmpl.DAG.Tasks
+	}
+	for i, group := range tmpl.Steps {
+		for _, step := range group.Steps {
+			tasks = append(tasks, wfv1.DAGTask{
+				Name: fmt.Sprintf("[%d].%s", i, step.Name), Template: step.Template, Inline: step.Inline, TemplateRef: step.TemplateRef, Hooks: step.Hooks,
+				OnExit: step.OnExit, //nolint:staticcheck // OnExit is deprecated but still honored for backward compatibility
+			})
+		}
+	}
+	return tasks
+}
+
+// HoldsActorTemplate reports whether tmpl is an actor template, or has one
+// inline in a step or DAG task, at any depth.
+func HoldsActorTemplate(tmpl *wfv1.Template) bool {
+	return tmpl != nil && (tmpl.Actor != nil || slices.ContainsFunc(childTasks(tmpl), func(task wfv1.DAGTask) bool { return HoldsActorTemplate(task.Inline) }))
 }

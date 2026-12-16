@@ -172,7 +172,7 @@ func TestFormulateRetryWorkflowActor(t *testing.T) {
 		assertBadRequest(t, err, `re-running actor step "prep" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`)
 	})
 
-	t.Run("key known only from the actor record", func(t *testing.T) {
+	t.Run("template not in the workflow", func(t *testing.T) {
 		wf := actorWorkflow(t, wfv1.WorkflowSucceeded, wfv1.NodeSucceeded, "own")
 		prep := wf.Status.Nodes["wf-prep"]
 		prep.TemplateName = "missing"
@@ -180,6 +180,41 @@ func TestFormulateRetryWorkflowActor(t *testing.T) {
 		_, _, err := FormulateRetryWorkflow(ctx, wf, true, "displayName=prep", nil)
 		assertBadRequest(t, err, `re-running actor step "prep" with actor.key or actor.forkFrom is not implemented yet. Use argo resubmit to run the workflow again`)
 	})
+
+	// An inline template has no name: it is found through the step that holds it.
+	for actor, refused := range map[string]bool{
+		"{image: busybox, command: [make]}": false,
+		"{forkFrom: s, command: [make]}":    true,
+	} {
+		for name, inline := range map[string]struct{ task, boundary, node string }{
+			"DAG task":      {"dag: {tasks: [{name: build, inline: {actor: %s}}]}", "wf", "wf.build"},
+			"step":          {"steps: [[{name: other, template: own}], [{name: build, inline: {actor: %s}}]]", "wf", "wf[1].build"},
+			"loop":          {"dag: {tasks: [{name: build, withItems: ['a(b'], inline: {actor: %s}}]}", "wf", "wf.build(0:a(b)"},
+			"nested inline": {"dag: {tasks: [{name: sub, inline: {steps: [[{name: build, inline: {actor: %s}}]]}}]}", "wf-sub", "wf.sub[0].build"},
+		} {
+			t.Run(fmt.Sprintf("inline %s %s", name, actor), func(t *testing.T) {
+				wf := actorWorkflow(t, wfv1.WorkflowFailed, wfv1.NodeFailed, "own")
+				wf.Spec.Templates[0] = wfv1.Template{}
+				wfv1.MustUnmarshal("name: main\n"+fmt.Sprintf(inline.task, actor), &wf.Spec.Templates[0])
+				root := wf.Status.Nodes["wf"]
+				root.TemplateName = "main"
+				if inline.boundary == "wf-sub" {
+					wf.Status.Nodes["wf-sub"] = wfv1.NodeStatus{ID: "wf-sub", Name: "wf.sub", Type: wfv1.NodeTypeSteps, BoundaryID: "wf", Phase: wfv1.NodeFailed, Children: []string{"wf-build"}}
+					root.Children = append(root.Children, "wf-sub")
+				}
+				wf.Status.Nodes["wf"] = root
+				build := wf.Status.Nodes["wf-build"]
+				build.TemplateName, build.BoundaryID, build.Name = "", inline.boundary, inline.node
+				wf.Status.Nodes["wf-build"] = build
+				_, _, err := FormulateRetryWorkflow(ctx, wf, false, "", nil)
+				if refused {
+					assertBadRequest(t, err, rerunRefusal)
+					return
+				}
+				require.NoError(t, err)
+			})
+		}
+	}
 
 	// An exit handler always runs again. One with a key would run its node's
 	// task again in an actor that has run it, which the executor never does.
