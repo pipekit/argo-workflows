@@ -13,9 +13,10 @@ import (
 // plan runs again an actor step with key or forkFrom: such a step needs the
 // state of an actor from before it ran, and re-running it is not
 // implemented yet. An actor step without them gets a new actor of its own,
-// as a pod step gets a new pod, so it is always allowed.
+// as a pod step gets a new pod, so it is always allowed. What a memoized
+// resubmit keeps is checked by refuseLostActorState.
 func refuseActorRerun(wf *wfv1.Workflow, plan resetPlan) error {
-	return refuseActorNodesRerun(wf, actorNodesToRerun(wf, func(node wfv1.NodeStatus) bool {
+	return refuseActorNodesRerun(wf, actorSteps(wf, func(node wfv1.NodeStatus) bool {
 		return plan.toDelete[node.ID] || plan.toReset[node.ID]
 	}))
 }
@@ -23,9 +24,10 @@ func refuseActorRerun(wf *wfv1.Workflow, plan resetPlan) error {
 // refuseActorExitHandlerRerun refuses an argo retry of a workflow whose exit
 // handler ran an actor step with key or forkFrom, for the same reason: the
 // exit handler runs again whatever the plan. A resubmitted workflow has
-// actors of its own, so its exit handler may.
+// actors of its own, so its exit handler may, unless it needs the state of an
+// actor from before (refuseLostActorState).
 func refuseActorExitHandlerRerun(wf *wfv1.Workflow) error {
-	return refuseActorNodesRerun(wf, actorNodesToRerun(wf, func(node wfv1.NodeStatus) bool {
+	return refuseActorNodesRerun(wf, actorSteps(wf, func(node wfv1.NodeStatus) bool {
 		return strings.HasPrefix(node.Name, wf.Name+".onExit")
 	}))
 }
@@ -39,12 +41,13 @@ func refuseActorNodesRerun(wf *wfv1.Workflow, nodes []wfv1.NodeStatus) error {
 	return nil
 }
 
-// actorNodesToRerun returns the Actor nodes that rerun says run again, sorted
-// by ID so the refusal is the same on every call.
-func actorNodesToRerun(wf *wfv1.Workflow, rerun func(wfv1.NodeStatus) bool) []wfv1.NodeStatus {
+// actorSteps returns the nodes of actor steps, and the placeholders of
+// memoized ones, that include says, sorted by ID so the refusal is the same on
+// every call.
+func actorSteps(wf *wfv1.Workflow, include func(wfv1.NodeStatus) bool) []wfv1.NodeStatus {
 	var nodes []wfv1.NodeStatus
 	for _, node := range wf.Status.Nodes {
-		if node.Type == wfv1.NodeTypeActor && rerun(node) {
+		if isActorStep(node) && include(node) {
 			nodes = append(nodes, node)
 		}
 	}

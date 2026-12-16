@@ -820,6 +820,9 @@ func FormulateResubmitWorkflow(ctx context.Context, wf *wfv1.Workflow, memoized 
 	if err = refuseActorRerun(wf, plan); err != nil {
 		return nil, err
 	}
+	if err = refuseLostActorState(wf, plan); err != nil {
+		return nil, err
+	}
 
 	// Apply the plan under the new workflow name. Node IDs are derived from node
 	// names, which start with the workflow name, so every name, ID and
@@ -846,7 +849,7 @@ func FormulateResubmitWorkflow(ctx context.Context, wf *wfv1.Workflow, memoized 
 			// succeeded, so it keeps its failure and its message.
 			original := "original pod"
 			if node.Type == wfv1.NodeTypeActor {
-				original = "original actor step"
+				original = memoizedActorStep
 			}
 			node.Type = wfv1.NodeTypeSkipped
 			// A pooled task's ledger, like a pod, belongs to the original
