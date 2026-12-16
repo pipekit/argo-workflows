@@ -13,7 +13,7 @@ import (
 
 func TestActorBreakerWindows(t *testing.T) {
 	b := NewBreaker(10 * time.Second)
-	start := newTestClock().now()
+	start := time.Now()
 	at := start.Add
 
 	probe, err := b.allow(at(0))

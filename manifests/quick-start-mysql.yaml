@@ -57,8 +57,9 @@ spec:
                     description: |-
                       Strategy is OnWorkflowCompletion, the default, or Retain.
                       With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes.
-                      With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors.
-                      Nothing deletes a released actor, and no other workflow can reuse one.
+                      With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released.
+                      An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed.
+                      Nothing deletes the actors that are left, and no other workflow can reuse one.
                     enum:
                     - ""
                     - OnWorkflowCompletion
@@ -17857,7 +17858,7 @@ spec:
                     actor:
                       description: |-
                         Actor runs a command in an Agent Substrate actor instead of a pod.
-                        Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused.
+                        Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template.
                         See https://argo-workflows.readthedocs.io/en/latest/actor-template/
                       properties:
                         args:
@@ -18045,10 +18046,12 @@ spec:
                             ForkFrom starts this step's actor as a copy of the actor of that key.
                             With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.
                             Without Key, the copy is a one-off actor.
+                            The step fails if no step has created the actor to copy.
                           type: string
                         image:
                           description: |-
-                            Image is the image the actor is created from.
+                            Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.
+                            If the step reuses an existing actor, it must be the image that actor was created from.
                             It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.
                           type: string
                         key:
@@ -18057,11 +18060,13 @@ spec:
                             Each workflow has its own keys.
                             With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.
                             Without them, the step reuses the actor, and fails if no step has created it.
+                            An actor that a step has run in is not created again if it goes missing: the step then fails.
                             Without Key, the step runs in a one-off actor, deleted when the step finishes.
                           type: string
                         resources:
                           description: |-
-                            Resources are the actor's CPU and memory, used when the actor is created from Image.
+                            Resources are the CPU and memory of the actor created from Image, and can only be set with it.
+                            For each, the limit is used, or the request if there is no limit.
                             The whole size is reserved for the actor for as long as it runs, whether or not the step uses it.
                             Only cpu and memory are allowed.
                           properties:
@@ -44542,8 +44547,9 @@ spec:
                         description: |-
                           Strategy is OnWorkflowCompletion, the default, or Retain.
                           With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes.
-                          With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors.
-                          Nothing deletes a released actor, and no other workflow can reuse one.
+                          With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released.
+                          An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed.
+                          Nothing deletes the actors that are left, and no other workflow can reuse one.
                         enum:
                         - ""
                         - OnWorkflowCompletion
@@ -62438,7 +62444,7 @@ spec:
                         actor:
                           description: |-
                             Actor runs a command in an Agent Substrate actor instead of a pod.
-                            Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused.
+                            Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template.
                             See https://argo-workflows.readthedocs.io/en/latest/actor-template/
                           properties:
                             args:
@@ -62629,10 +62635,12 @@ spec:
                                 ForkFrom starts this step's actor as a copy of the actor of that key.
                                 With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.
                                 Without Key, the copy is a one-off actor.
+                                The step fails if no step has created the actor to copy.
                               type: string
                             image:
                               description: |-
-                                Image is the image the actor is created from.
+                                Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.
+                                If the step reuses an existing actor, it must be the image that actor was created from.
                                 It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.
                               type: string
                             key:
@@ -62641,11 +62649,13 @@ spec:
                                 Each workflow has its own keys.
                                 With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.
                                 Without them, the step reuses the actor, and fails if no step has created it.
+                                An actor that a step has run in is not created again if it goes missing: the step then fails.
                                 Without Key, the step runs in a one-off actor, deleted when the step finishes.
                               type: string
                             resources:
                               description: |-
-                                Resources are the actor's CPU and memory, used when the actor is created from Image.
+                                Resources are the CPU and memory of the actor created from Image, and can only be set with it.
+                                For each, the limit is used, or the request if there is no limit.
                                 The whole size is reserved for the actor for as long as it runs, whether or not the step uses it.
                                 Only cpu and memory are allowed.
                               properties:
@@ -92312,8 +92322,9 @@ spec:
                     description: |-
                       Strategy is OnWorkflowCompletion, the default, or Retain.
                       With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes.
-                      With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors.
-                      Nothing deletes a released actor, and no other workflow can reuse one.
+                      With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released.
+                      An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed.
+                      Nothing deletes the actors that are left, and no other workflow can reuse one.
                     enum:
                     - ""
                     - OnWorkflowCompletion
@@ -110112,7 +110123,7 @@ spec:
                     actor:
                       description: |-
                         Actor runs a command in an Agent Substrate actor instead of a pod.
-                        Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused.
+                        Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template.
                         See https://argo-workflows.readthedocs.io/en/latest/actor-template/
                       properties:
                         args:
@@ -110300,10 +110311,12 @@ spec:
                             ForkFrom starts this step's actor as a copy of the actor of that key.
                             With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.
                             Without Key, the copy is a one-off actor.
+                            The step fails if no step has created the actor to copy.
                           type: string
                         image:
                           description: |-
-                            Image is the image the actor is created from.
+                            Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.
+                            If the step reuses an existing actor, it must be the image that actor was created from.
                             It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.
                           type: string
                         key:
@@ -110312,11 +110325,13 @@ spec:
                             Each workflow has its own keys.
                             With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.
                             Without them, the step reuses the actor, and fails if no step has created it.
+                            An actor that a step has run in is not created again if it goes missing: the step then fails.
                             Without Key, the step runs in a one-off actor, deleted when the step finishes.
                           type: string
                         resources:
                           description: |-
-                            Resources are the actor's CPU and memory, used when the actor is created from Image.
+                            Resources are the CPU and memory of the actor created from Image, and can only be set with it.
+                            For each, the limit is used, or the request if there is no limit.
                             The whole size is reserved for the actor for as long as it runs, whether or not the step uses it.
                             Only cpu and memory are allowed.
                           properties:
@@ -141522,8 +141537,6 @@ spec:
                     deadline:
                       format: date-time
                       type: string
-                    gracePeriod:
-                      type: string
                     includeScriptOutput:
                       type: boolean
                     progressFileTickDuration:
@@ -154594,8 +154607,9 @@ spec:
                     description: |-
                       Strategy is OnWorkflowCompletion, the default, or Retain.
                       With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes.
-                      With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors.
-                      Nothing deletes a released actor, and no other workflow can reuse one.
+                      With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released.
+                      An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed.
+                      Nothing deletes the actors that are left, and no other workflow can reuse one.
                     enum:
                     - ""
                     - OnWorkflowCompletion
@@ -172394,7 +172408,7 @@ spec:
                     actor:
                       description: |-
                         Actor runs a command in an Agent Substrate actor instead of a pod.
-                        Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused.
+                        Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template.
                         See https://argo-workflows.readthedocs.io/en/latest/actor-template/
                       properties:
                         args:
@@ -172582,10 +172596,12 @@ spec:
                             ForkFrom starts this step's actor as a copy of the actor of that key.
                             With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.
                             Without Key, the copy is a one-off actor.
+                            The step fails if no step has created the actor to copy.
                           type: string
                         image:
                           description: |-
-                            Image is the image the actor is created from.
+                            Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.
+                            If the step reuses an existing actor, it must be the image that actor was created from.
                             It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.
                           type: string
                         key:
@@ -172594,11 +172610,13 @@ spec:
                             Each workflow has its own keys.
                             With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.
                             Without them, the step reuses the actor, and fails if no step has created it.
+                            An actor that a step has run in is not created again if it goes missing: the step then fails.
                             Without Key, the step runs in a one-off actor, deleted when the step finishes.
                           type: string
                         resources:
                           description: |-
-                            Resources are the actor's CPU and memory, used when the actor is created from Image.
+                            Resources are the CPU and memory of the actor created from Image, and can only be set with it.
+                            For each, the limit is used, or the request if there is no limit.
                             The whole size is reserved for the actor for as long as it runs, whether or not the step uses it.
                             Only cpu and memory are allowed.
                           properties:
@@ -198986,7 +199004,7 @@ metadata:
       If <= v3.2 you must replace `workflowtasksets/status` with `patch workflowtasksets`.
 
       Actor templates also need `get` on workflowtasksets, the workflowtaskresults
-      rules, and `get` on the Secret that holds the artifact repository's S3 access keys.
+      rules, and `get` on every Secret that holds S3 access keys for the artifacts of their steps.
   name: agent
 rules:
 - apiGroups:
@@ -199380,13 +199398,6 @@ rules:
   - create
   - get
   - delete
-- apiGroups:
-  - ""
-  resources:
-  - services
-  verbs:
-  - get
-  - create
 - apiGroups:
   - ""
   resourceNames:

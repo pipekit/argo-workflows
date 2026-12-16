@@ -840,7 +840,7 @@ func FormulateResubmitWorkflow(ctx context.Context, wf *wfv1.Workflow, memoized 
 		node.Name = rename(node.Name)
 		node.StartedAt = now
 		node.FinishedAt = now
-		if node.Type == wfv1.NodeTypePod || node.Type == wfv1.NodeTypeActor {
+		if node.IsExecutorNode() {
 			// A completed pod or actor step is memoized: it keeps its phase
 			// and outputs but becomes a placeholder that points at the node
 			// of the original workflow rather than expecting a pod or actor

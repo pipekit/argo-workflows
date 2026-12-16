@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -214,6 +215,10 @@ func AgentHost(agent, namespace, clusterDomain string) string {
 // ReadyzPath is served by the actor's executor (argoexec actor): 200 OK once
 // it takes tasks. It is the actor's wake-up probe.
 const ReadyzPath = "/readyz"
+
+// GracePeriod is how long a step's processes get between SIGTERM and SIGKILL
+// when it is stopped: a pod's default terminationGracePeriodSeconds.
+const GracePeriod = 30 * time.Second
 
 // AgentKeyPlaceholder marks, in the argo-agent URL the executor is given, where
 // the agent key goes: the actor's name up to its first hyphen. The

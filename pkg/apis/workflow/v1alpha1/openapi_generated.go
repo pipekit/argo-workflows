@@ -201,7 +201,7 @@ func schema_pkg_apis_workflow_v1alpha1_ActorCheckpoint(ref common.ReferenceCallb
 				Properties: map[string]spec.Schema{
 					"nodeID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "NodeID is the ID of the node the checkpoint was taken for.",
+							Description: "NodeID is the ID of the retried step's Retry node, whose attempts the checkpoint is for.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
@@ -225,12 +225,12 @@ func schema_pkg_apis_workflow_v1alpha1_ActorGC(ref common.ReferenceCallback) com
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ActorGC says what happens to a workflow's keyed actors when it completes. An actor without a key is always deleted when its step finishes.",
+				Description: "ActorGC says what happens to a workflow's keyed actors when it completes, or is deleted before that. An actor without a key is always deleted when its step finishes.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"strategy": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Strategy is OnWorkflowCompletion, the default, or Retain. With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes. With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors. Nothing deletes a released actor, and no other workflow can reuse one.",
+							Description: "Strategy is OnWorkflowCompletion, the default, or Retain. With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes. With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released. An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed. Nothing deletes the actors that are left, and no other workflow can reuse one.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -301,7 +301,7 @@ func schema_pkg_apis_workflow_v1alpha1_ActorStatus(ref common.ReferenceCallback)
 					},
 					"state": {
 						SchemaProps: spec.SchemaProps{
-							Description: "State is the actor's lifecycle state: Creating, Running, Suspended, Crashed, Deleted, or Released when actorGC Retain left the actor at the workflow's completion.",
+							Description: "State is the actor's lifecycle state: Creating, Running, Suspended, Crashed, Deleted, or Released when actorGC Retain left the actor suspended at the workflow's completion. Retain leaves a crashed actor too, whose state stays Crashed.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
@@ -309,14 +309,14 @@ func schema_pkg_apis_workflow_v1alpha1_ActorStatus(ref common.ReferenceCallback)
 					},
 					"stepCount": {
 						SchemaProps: spec.SchemaProps{
-							Description: "StepCount is how many steps have run in the actor so far. It goes back to 0 when the step that created the actor has a retryStrategy and fails, because the actor is then deleted and its key reads as never created.",
+							Description: "StepCount is how many steps have been given to the actor so far, counting each attempt of a retried step. It goes back to 0 when the step that created the actor has a retryStrategy and fails, because the actor is then deleted and its key reads as never created.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
 					},
 					"lastNodeID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LastNodeID is the ID of the node that last used the actor.",
+							Description: "LastNodeID is the ID of the node that uses the actor, or that last used it.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -335,7 +335,7 @@ func schema_pkg_apis_workflow_v1alpha1_ActorStatus(ref common.ReferenceCallback)
 					},
 					"image": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Image is the image the actor was created from, recorded when it is created. An actor's image never changes.",
+							Description: "Image is the image the actor was created from, or that of the actor it was forked from, recorded when it is created. An actor's image never changes.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -383,12 +383,6 @@ func schema_pkg_apis_workflow_v1alpha1_ActorTask(ref common.ReferenceCallback) c
 						SchemaProps: spec.SchemaProps{
 							Description: "Deadline is the task's absolute deadline: the earliest of the workflow deadline (except for exit handler tasks), the retry strategy's maxDuration, the node's start plus the template's timeout, and the time the task was offered plus the template's activeDeadlineSeconds.",
 							Ref:         ref("k8s.io/apimachinery/pkg/apis/meta/v1.Time"),
-						},
-					},
-					"gracePeriod": {
-						SchemaProps: spec.SchemaProps{
-							Description: "GracePeriod is how long the task has to stop once interrupted, before it is killed.",
-							Ref:         ref("k8s.io/apimachinery/pkg/apis/meta/v1.Duration"),
 						},
 					},
 					"traceContext": {
@@ -474,26 +468,26 @@ func schema_pkg_apis_workflow_v1alpha1_ActorTemplate(ref common.ReferenceCallbac
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ActorTemplate runs a command in an Agent Substrate actor instead of a pod. An actor keeps its memory, files and processes from one step to the next. Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise a workflow with one is refused. Beta: may change in incompatible ways in future minor releases. See https://argo-workflows.readthedocs.io/en/latest/actor-template/",
+				Description: "ActorTemplate runs a command in an Agent Substrate actor instead of a pod. An actor keeps its memory, files and processes from one step to the next. Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise the controller fails a workflow with one, which lint and the Argo Server may have accepted. Beta: may change in incompatible ways in future minor releases. See https://argo-workflows.readthedocs.io/en/latest/actor-template/",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"key": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Key names the workflow's actor this step runs in. Each workflow has its own keys. With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does. Without them, the step reuses the actor, and fails if no step has created it. Without Key, the step runs in a one-off actor, deleted when the step finishes.",
+							Description: "Key names the workflow's actor this step runs in. Each workflow has its own keys. With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does. Without them, the step reuses the actor, and fails if no step has created it. An actor that a step has run in is not created again if it goes missing: the step then fails. Without Key, the step runs in a one-off actor, deleted when the step finishes.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 					"forkFrom": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ForkFrom starts this step's actor as a copy of the actor of that key. With Key, the copy becomes that key's actor, or that key's actor is reused if it exists. Without Key, the copy is a one-off actor.",
+							Description: "ForkFrom starts this step's actor as a copy of the actor of that key. With Key, the copy becomes that key's actor, or that key's actor is reused if it exists. Without Key, the copy is a one-off actor. The step fails if no step has created the actor to copy.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 					"image": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Image is the image the actor is created from. It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.",
+							Description: "Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`. If the step reuses an existing actor, it must be the image that actor was created from. It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -575,7 +569,7 @@ func schema_pkg_apis_workflow_v1alpha1_ActorTemplate(ref common.ReferenceCallbac
 					},
 					"resources": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Resources are the actor's CPU and memory, used when the actor is created from Image. The whole size is reserved for the actor for as long as it runs, whether or not the step uses it. Only cpu and memory are allowed.",
+							Description: "Resources are the CPU and memory of the actor created from Image, and can only be set with it. For each, the limit is used, or the request if there is no limit. The whole size is reserved for the actor for as long as it runs, whether or not the step uses it. Only cpu and memory are allowed.",
 							Default:     map[string]interface{}{},
 							Ref:         ref("k8s.io/api/core/v1.ResourceRequirements"),
 						},
@@ -8025,7 +8019,7 @@ func schema_pkg_apis_workflow_v1alpha1_Template(ref common.ReferenceCallback) co
 					},
 					"actor": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Actor runs a command in an Agent Substrate actor instead of a pod. Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused. See https://argo-workflows.readthedocs.io/en/latest/actor-template/",
+							Description: "Actor runs a command in an Agent Substrate actor instead of a pod. Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template. See https://argo-workflows.readthedocs.io/en/latest/actor-template/",
 							Ref:         ref("github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1.ActorTemplate"),
 						},
 					},
@@ -10188,7 +10182,7 @@ func schema_pkg_apis_workflow_v1alpha1_WorkflowTaskSetSpec(ref common.ReferenceC
 					},
 					"actorDispatch": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ActorDispatch holds, for each actor step handed out to argo-agent and keyed by its node ID, what argo-agent needs to hand it to its actor.",
+							Description: "ActorDispatch holds, for each actor step offered to argo-agent and keyed by its node ID, what argo-agent needs to hand it to its actor.",
 							Type:        []string{"object"},
 							AdditionalProperties: &spec.SchemaOrBool{
 								Allows: true,

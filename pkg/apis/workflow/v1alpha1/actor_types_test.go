@@ -122,7 +122,6 @@ func TestActorObjectsRoundTrip(t *testing.T) {
 			Scope:                     "argo-team-a",
 			IncludeScriptOutput:       true,
 			Deadline:                  &later,
-			GracePeriod:               &metav1.Duration{Duration: 10 * time.Second},
 			TraceContext:              map[string]string{"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},
 			ProgressPatchTickDuration: &metav1.Duration{Duration: time.Minute},
 			ProgressFileTickDuration:  &metav1.Duration{Duration: 3 * time.Second},

@@ -323,50 +323,22 @@ func TestActorForkSourceChecks(t *testing.T) {
 	})
 }
 
-// An output path an earlier step in the actor left is the executor's error,
-// and the step is retried like any other failure.
-func TestActorOutputPathExists(t *testing.T) {
-	h := newActorHarness(t, actorWorkflow(`
-  - name: main
-    steps:
-    - - name: a
-        template: write
-    - - name: b
-        template: write-again
-  - name: write
-    actor:
-      key: s
-      image: `+actorImage+`
-      command: [true]
-    outputs:
-      parameters:
-      - name: out
-        valueFrom:
-          path: /tmp/out.txt
-  - name: write-again
-    retryStrategy:
-      limit: 2
-      retryPolicy: Always
-    actor:
-      key: s
-      command: [true]
-    outputs:
-      parameters:
-      - name: out
-        valueFrom:
-          path: /tmp/out.txt
-`))
-	h.runStep("a")
-	b := h.dispatch("b(0)")
-	require.NotNil(t, b.ActorTask, b.Message)
-	h.handOut(b.ID)
-	const x4 = `output parameter "out": path /tmp/out.txt already exists in the actor: an earlier step left it, and each step in an actor needs output paths of its own`
-	h.complete(b.ID, wfv1.NodeError, x4)
+// A step whose executor reports an error, such as an output path it must not
+// clear, keeps the executor's message, and is retried if its retryPolicy says
+// so.
+func TestActorExecutorErrorRetried(t *testing.T) {
+	h := newActorHarness(t, retriedJoin("      limit: 1\n      retryPolicy: Always"))
+	h.runStep("create")
+	fix := h.dispatch("fix(0)")
+	require.NotNil(t, fix.ActorTask, fix.Message)
+	h.handOut(fix.ID)
+	const message = `output parameter "out": path out.txt must be absolute in an actor`
+	h.complete(fix.ID, wfv1.NodeError, message)
 	h.reconcile()
-	b = h.node("b(0)")
-	assert.Equal(t, wfv1.NodeError, b.Phase)
-	assert.Equal(t, x4, b.Message, "the executor's message is kept")
-	next := h.dispatch("b(1)")
+	fix = h.node("fix(0)")
+	assert.Equal(t, wfv1.NodeError, fix.Phase)
+	assert.Equal(t, message, fix.Message, "the executor's message is kept")
+	next := h.dispatch("fix(1)")
 	assert.NotNil(t, next.ActorTask, "retried: %s", next.Message)
 }
 

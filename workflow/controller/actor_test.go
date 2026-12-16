@@ -27,6 +27,7 @@ import (
 	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/controller/actorcalls"
+	wfutil "github.com/argoproj/argo-workflows/v4/workflow/util"
 )
 
 // The actor tests run workflows whose status says they are already Running:
@@ -80,7 +81,7 @@ type actorHarness struct {
 	controller *WorkflowController
 	rt         *fake.Runtime
 	// gate holds the actor pool's calls until reconcile makes them.
-	gate *gatedRuntime
+	gate *fake.Gated
 	wf   *wfv1.Workflow
 	woc  *wfOperationCtx
 }
@@ -142,7 +143,7 @@ func (h *actorHarness) setRuntime(rt actors.Runtime, settings ActorSettings) {
 		h.controller.SetActorRuntime(h.ctx(), nil, settings)
 		return
 	}
-	h.gate = newGatedRuntime(rt)
+	h.gate = fake.NewGated(rt)
 	h.controller.SetActorRuntime(h.ctx(), h.gate, settings)
 }
 
@@ -184,11 +185,11 @@ func (h *actorHarness) runCalls() {
 	// together, as they would be with the runtime already answering.
 	if pool := h.controller.actorRuntime.currentPool(); pool != nil {
 		require.Eventually(h.t, func() bool {
-			return int(h.gate.atGate.Load()) == min(pool.Outstanding(), actorcalls.PoolSize)
+			return int(h.gate.AtGate.Load()) == min(pool.Outstanding(), actorcalls.PoolSize)
 		}, 10*time.Second, time.Millisecond)
 	}
-	h.gate.setOpen(true)
-	defer h.gate.setOpen(false)
+	h.gate.SetOpen(true)
+	defer h.gate.SetOpen(false)
 	waitActorPool(h.t, h.controller)
 }
 
@@ -204,9 +205,39 @@ func (h *actorHarness) reconcileOnce() {
 // stored is the workflow as stored.
 func (h *actorHarness) stored() *wfv1.Workflow {
 	h.t.Helper()
-	stored, err := h.controller.wfclientset.ArgoprojV1alpha1().Workflows(h.wf.Namespace).Get(h.ctx(), h.wf.Name, metav1.GetOptions{})
+	stored, err := h.getStored()
 	require.NoError(h.t, err)
 	return stored
+}
+
+// getStored is stored for the condition of a require.Eventually, which must
+// not fail the test as it runs in a goroutine of its own.
+func (h *actorHarness) getStored() (*wfv1.Workflow, error) {
+	return h.controller.wfclientset.ArgoprojV1alpha1().Workflows(h.wf.Namespace).Get(h.ctx(), h.wf.Name, metav1.GetOptions{})
+}
+
+// processStored puts the stored workflow in the informer's cache, as the
+// test's informer follows no writes, queues it, and processes the queue's next
+// item. It returns the workflow as then stored, or nil if any of it fails, for
+// the condition of a require.Eventually (getStored).
+func (h *actorHarness) processStored() *wfv1.Workflow {
+	wf, err := h.getStored()
+	if err != nil {
+		return nil
+	}
+	un, err := wfutil.ToUnstructured(wf)
+	if err != nil || h.controller.wfInformer.GetIndexer().Update(un) != nil {
+		return nil
+	}
+	h.controller.wfQueue.Add(wf.Namespace + "/" + wf.Name)
+	if !h.controller.processNextItem(h.ctx()) {
+		return nil
+	}
+	wf, err = h.getStored()
+	if err != nil {
+		return nil
+	}
+	return wf
 }
 
 // node is the stored workflow's node of display name name.

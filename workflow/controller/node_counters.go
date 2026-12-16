@@ -8,7 +8,7 @@ type counter func(wfv1.NodeStatus) bool
 
 func (woc *wfOperationCtx) getActivePodsCounter(boundaryID string) counter {
 	return func(node wfv1.NodeStatus) bool {
-		return (node.Type == wfv1.NodeTypePod || node.Type == wfv1.NodeTypeActor) &&
+		return node.IsExecutorNode() &&
 			// Only count pods that match the provided boundaryID, or all if no boundaryID was provided
 			(boundaryID == "" || node.BoundaryID == boundaryID) &&
 			// Only count Running or Pending pods

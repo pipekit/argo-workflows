@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -24,19 +23,6 @@ import (
 	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 )
-
-// agentInfoRuntime is the fake runtime with argo-agent's settings changed by
-// edit.
-type agentInfoRuntime struct {
-	*fake.Runtime
-	edit func(*actors.AgentInfo)
-}
-
-func (r agentInfoRuntime) Agent(ctx context.Context, namespace string) (actors.AgentInfo, error) {
-	info, err := r.Runtime.Agent(ctx, namespace)
-	r.edit(&info)
-	return info, err
-}
 
 func (h *actorHarness) agentPod() *apiv1.Pod {
 	h.t.Helper()
@@ -99,13 +85,10 @@ func TestActorAgentPod(t *testing.T) {
 	assert.True(t, agentServesActors(pod))
 }
 
-// Without a trust bundle signer, argo-agent trusts the system's roots, and
-// gets no projected volume.
-func TestActorAgentPodWithoutTrustBundle(t *testing.T) {
+// Without an instance ID or a signed URL lifetime, argo-agent gets neither.
+func TestActorAgentPodWithoutSettings(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
-	h.setRuntime(agentInfoRuntime{Runtime: h.rt, edit: func(info *actors.AgentInfo) {
-		info.IssuerTrustBundleSignerName = ""
-	}}, ActorSettings{})
+	h.setRuntime(h.rt, ActorSettings{})
 	h.reconcile()
 	h.reconcile()
 
@@ -115,8 +98,8 @@ func TestActorAgentPodWithoutTrustBundle(t *testing.T) {
 		"--actor-port=8080",
 		"--actor-issuer-url=https://issuer.fake.invalid",
 		"--actor-audience=argo-agent:actors-uid",
+		"--actor-trust-bundle=/var/run/argo-actor-issuer/ca.pem",
 	}, actorArgs(main.Args))
-	assert.False(t, slices.ContainsFunc(pod.Spec.Volumes, func(v apiv1.Volume) bool { return v.Name == "actor-issuer-ca" }))
 	assert.False(t, slices.ContainsFunc(main.Env, func(e apiv1.EnvVar) bool { return e.Name == common.EnvVarInstanceID }), "no instance ID, no env var")
 }
 
@@ -127,7 +110,9 @@ func TestAgentPodWithoutActorSteps(t *testing.T) {
 	ctx := logging.TestContext(t.Context())
 	cancel, controller := newController(ctx, wf, defaultServiceAccount)
 	defer cancel()
-	controller.SetActorRuntime(ctx, fake.New(), ActorSettings{})
+	rt := fake.New()
+	rt.AddNamespace(wf.Namespace, "argo-default")
+	controller.SetActorRuntime(ctx, rt, ActorSettings{})
 	woc := newWorkflowOperationCtx(ctx, wf, controller)
 	woc.operate(ctx)
 

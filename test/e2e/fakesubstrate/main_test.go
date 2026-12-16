@@ -1,14 +1,8 @@
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"testing"
-	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,22 +18,6 @@ func TestMatches(t *testing.T) {
 	assert.False(t, matches([]string{"*.example.com"}, port, "a.api.example.com", 8080))
 	assert.False(t, matches([]string{"*.example.com"}, port, "example.com", 8080))
 	assert.True(t, matches([]string{"*"}, &ateapi.Ports{All: &ateapi.AllPorts{}}, "anything", 1))
-}
-
-func TestToken(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	f := &fake{opts: options{issuer: "https://issuer.example"}, key: key, kid: "k"}
-	raw, err := f.token(actorRef{"argo-e2e", "abc-1"}, "argo-agent:uid", 5*time.Minute)
-	require.NoError(t, err)
-	tok, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.ES256})
-	require.NoError(t, err)
-	var claims jwt.Claims
-	require.NoError(t, tok.Claims(&key.PublicKey, &claims))
-	assert.Equal(t, "https://issuer.example", claims.Issuer)
-	assert.Equal(t, "actor/argo-e2e/abc-1", claims.Subject)
-	assert.Equal(t, jwt.Audience{"argo-agent:uid"}, claims.Audience)
-	require.NoError(t, claims.Validate(jwt.Expected{Issuer: "https://issuer.example", AnyAudience: jwt.Audience{"argo-agent:uid"}, Time: time.Now()}))
 }
 
 func TestActorPod(t *testing.T) {

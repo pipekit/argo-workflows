@@ -612,7 +612,7 @@ func TestActorsConfigInvalidReloadKeepsDecisions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newActorHarness(t, artifactSteps)
 			built := stubActorRuntime(t, func(*config.ActorsConfig) (actors.Runtime, error) {
-				h.gate = newGatedRuntime(h.rt)
+				h.gate = fake.NewGated(h.rt)
 				return h.gate, nil
 			})
 			applied := testActorsConfig(t, "api.ate-system.svc:443")

@@ -3,6 +3,7 @@ package actors
 import (
 	"cmp"
 	"fmt"
+	"iter"
 	"net"
 	"net/url"
 	"strconv"
@@ -98,6 +99,23 @@ func S3EgressRule(bucket wfv1.S3Bucket) EgressRule {
 		mode = EgressHTTP
 	}
 	return EgressRule{Host: host, Port: port, Mode: mode}
+}
+
+// StoredArtifacts yields "inputs" or "outputs" with each artifact of tmpl that
+// needs a store: all but raw inputs, whose data is in the template.
+func StoredArtifacts(tmpl *wfv1.Template) iter.Seq2[string, *wfv1.Artifact] {
+	return func(yield func(string, *wfv1.Artifact) bool) {
+		for i := range tmpl.Inputs.Artifacts {
+			if art := &tmpl.Inputs.Artifacts[i]; art.Raw == nil && !yield("inputs", art) {
+				return
+			}
+		}
+		for i := range tmpl.Outputs.Artifacts {
+			if !yield("outputs", &tmpl.Outputs.Artifacts[i]) {
+				return
+			}
+		}
+	}
 }
 
 // S3StoreEgress is the egress rule an actor needs to reach the store of

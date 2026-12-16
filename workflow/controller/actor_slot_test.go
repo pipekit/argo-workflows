@@ -91,12 +91,10 @@ func TestActorCompletionFreesParallelism(t *testing.T) {
 	h.complete(join.ID, wfv1.NodeSucceeded, "")
 	require.False(t, throttler.Admit("default/waiting"))
 
-	h.gate.setOpen(true)
+	h.gate.SetOpen(true)
 	require.Eventually(t, func() bool {
-		// The test's informer follows no writes.
-		require.NoError(t, h.controller.wfInformer.GetIndexer().Update(unstructuredWorkflow(t, h.stored())))
-		h.controller.wfQueue.Add("default/actors")
-		return h.controller.processNextItem(h.ctx()) && h.stored().Status.Fulfilled()
+		wf := h.processStored()
+		return wf != nil && wf.Status.Fulfilled()
 	}, 10*time.Second, time.Millisecond)
 	assert.True(t, throttler.Admit("default/waiting"), "the completed workflow's place is free")
 	assert.Contains(t, h.stored().Finalizers, common.FinalizerActors, "its actors are yet to be deleted")
@@ -130,9 +128,13 @@ status:
 	h.controller.throttler.Add("default/other", 0, time.Now())
 	require.True(t, h.controller.throttler.Admit("default/other"))
 
-	h.gate.setOpen(true)
+	h.gate.SetOpen(true)
 	require.Eventually(t, func() bool {
-		return h.controller.processNextItem(h.ctx()) && len(h.stored().Finalizers) == 0
+		if !h.controller.processNextItem(h.ctx()) {
+			return false
+		}
+		wf, err := h.getStored()
+		return err == nil && len(wf.Finalizers) == 0
 	}, 10*time.Second, time.Millisecond, "the actor is deleted")
 	assert.Equal(t, wfv1.ActorDeleted, h.actor("a").State)
 	assert.True(t, h.controller.throttler.Admit("default/other"))

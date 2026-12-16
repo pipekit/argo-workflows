@@ -312,17 +312,16 @@ func TestRun_DoesNotStartTaskPastDeadline(t *testing.T) {
 	assert.NoFileExists(t, marker)
 }
 
-// An interrupted task gets SIGTERM first, and SIGKILL once its own grace
-// period, not the executor's default, is over.
+// An interrupted task gets SIGTERM first, and SIGKILL once the grace period
+// is over.
 func TestRun_InterruptSendsSIGTERMThenSIGKILLAfterGrace(t *testing.T) {
 	agent := newFakeAgent(t)
-	startActor(t, agent, time.Hour)
+	grace := 2 * time.Second
+	startActor(t, agent, grace)
 	dir := t.TempDir()
 	started, termed := filepath.Join(dir, "started"), filepath.Join(dir, "termed")
 	task := shellTask("wf-1", `trap 'echo term > "$TERMED"' TERM; touch "$STARTED"; while true; do sleep 0.1; done`,
 		apiv1.EnvVar{Name: "STARTED", Value: started}, apiv1.EnvVar{Name: "TERMED", Value: termed})
-	grace := 2 * time.Second
-	task.GracePeriod = &metav1.Duration{Duration: grace}
 	agent.offers <- task
 	require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 10*time.Second, 50*time.Millisecond)
 

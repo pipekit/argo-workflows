@@ -75,16 +75,11 @@ func (woc *wfOperationCtx) actorStoresRefusal(ctx context.Context, tmpl *wfv1.Te
 		}
 		return woc.actorStoreRefusal(what, loc.S3.S3Bucket)
 	}
-	for _, art := range t.Inputs.Artifacts {
-		if art.Raw != nil || !art.HasLocationOrKey() {
+	for kind, art := range actors.StoredArtifacts(t) {
+		if kind == "inputs" && !art.HasLocationOrKey() {
 			continue
 		}
-		if err := check(fmt.Sprintf("input artifact %q", art.Name), &art.ArtifactLocation); err != nil {
-			return err
-		}
-	}
-	for _, art := range t.Outputs.Artifacts {
-		if err := check(fmt.Sprintf("output artifact %q", art.Name), &art.ArtifactLocation); err != nil {
+		if err := check(fmt.Sprintf("%s artifact %q", strings.TrimSuffix(kind, "s"), art.Name), &art.ArtifactLocation); err != nil {
 			return err
 		}
 	}

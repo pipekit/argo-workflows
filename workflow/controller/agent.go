@@ -266,9 +266,7 @@ func (woc *wfOperationCtx) createAgentPod(ctx context.Context) (*apiv1.Pod, erro
 	agentMainCtr.Name = common.MainContainerName
 	agentMainCtr.Args = append([]string{"agent", "main"}, woc.getExecutorLogOpts(ctx)...)
 	if woc.actorAgent != nil {
-		if issuerVolume := woc.serveActors(agentMainCtr, *woc.actorAgent); issuerVolume != nil {
-			podVolumes = append(podVolumes, *issuerVolume)
-		}
+		podVolumes = append(podVolumes, woc.serveActors(agentMainCtr, *woc.actorAgent))
 	}
 
 	pod = &apiv1.Pod{
@@ -492,9 +490,8 @@ func isActorTemplate(t *wfv1.Template) bool { return t.Actor != nil }
 // serveActors makes argo-agent's main container ctr serve the workflow's
 // actors as info says: the actor port, the flags of `argoexec agent main`,
 // and the issuer's CA from a projected ClusterTrustBundle. It returns that
-// volume, or nil when info names no trust bundle signer, in which case
-// argo-agent trusts the system's roots.
-func (woc *wfOperationCtx) serveActors(ctr *apiv1.Container, info actors.AgentInfo) *apiv1.Volume {
+// volume.
+func (woc *wfOperationCtx) serveActors(ctr *apiv1.Container, info actors.AgentInfo) apiv1.Volume {
 	ctr.Ports = append(ctr.Ports, apiv1.ContainerPort{
 		Name:          agentActorPortName,
 		ContainerPort: actors.AgentPort,
@@ -512,16 +509,13 @@ func (woc *wfOperationCtx) serveActors(ctr *apiv1.Container, info actors.AgentIn
 	if id := woc.controller.Config.InstanceID; id != "" {
 		ctr.Env = append(ctr.Env, apiv1.EnvVar{Name: common.EnvVarInstanceID, Value: id})
 	}
-	if info.IssuerTrustBundleSignerName == "" {
-		return nil
-	}
 	ctr.Args = append(ctr.Args, "--actor-trust-bundle="+agentActorIssuerMountPath+"/"+agentActorIssuerFile)
 	ctr.VolumeMounts = append(ctr.VolumeMounts, apiv1.VolumeMount{
 		Name:      agentActorIssuerVolumeName,
 		MountPath: agentActorIssuerMountPath,
 		ReadOnly:  true,
 	})
-	return &apiv1.Volume{
+	return apiv1.Volume{
 		Name: agentActorIssuerVolumeName,
 		VolumeSource: apiv1.VolumeSource{
 			Projected: &apiv1.ProjectedVolumeSource{

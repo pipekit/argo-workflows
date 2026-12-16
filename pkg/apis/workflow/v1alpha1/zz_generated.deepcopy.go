@@ -98,11 +98,6 @@ func (in *ActorTask) DeepCopyInto(out *ActorTask) {
 		in, out := &in.Deadline, &out.Deadline
 		*out = (*in).DeepCopy()
 	}
-	if in.GracePeriod != nil {
-		in, out := &in.GracePeriod, &out.GracePeriod
-		*out = new(v1.Duration)
-		**out = **in
-	}
 	if in.TraceContext != nil {
 		in, out := &in.TraceContext, &out.TraceContext
 		*out = make(map[string]string, len(*in))

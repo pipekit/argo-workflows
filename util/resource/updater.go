@@ -12,7 +12,7 @@ func UpdateResourceDurations(ctx context.Context, wf *wfv1.Workflow) {
 	for nodeID, node := range wf.Status.Nodes {
 		// pods and actors are already calculated and so we do not need to compute them,
 		// AND they are the only nodes that should contribute to the total
-		if hasOwnResourcesDuration(node) {
+		if node.IsExecutorNode() {
 			wf.Status.ResourcesDuration = wf.Status.ResourcesDuration.Add(node.ResourcesDuration)
 		} else if node.Fulfilled() {
 			// compute the sum of all children
@@ -35,17 +35,10 @@ func resourceDuration(ctx context.Context, wf *wfv1.Workflow, node wfv1.NodeStat
 			logging.RequireLoggerFromContext(ctx).WithField("childID", childID).Debug(ctx, "was unable to obtain node")
 			continue
 		}
-		if hasOwnResourcesDuration(*child) {
+		if child.IsExecutorNode() {
 			v = v.Add(child.ResourcesDuration)
 		}
 		v = v.Add(resourceDuration(ctx, wf, *child, visited))
 	}
 	return v
-}
-
-// hasOwnResourcesDuration reports whether node's resources duration is set
-// when the node runs (DurationForPod, DurationForActor) rather than summed
-// from its children.
-func hasOwnResourcesDuration(node wfv1.NodeStatus) bool {
-	return node.Type == wfv1.NodeTypePod || node.Type == wfv1.NodeTypeActor
 }

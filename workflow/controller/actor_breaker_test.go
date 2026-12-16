@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	testingclock "k8s.io/utils/clock/testing"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors"
@@ -19,32 +19,11 @@ import (
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 )
 
-// testClock is a clock that moves only when told to. The actor pool reads it
-// from its goroutines.
-type testClock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func newTestClock() *testClock { return &testClock{t: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)} }
-
-func (c *testClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-func (c *testClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.t = c.t.Add(d)
-}
-
 // useClock makes the controller's actor breaker use clock.
-func (h *actorHarness) useClock(clock *testClock) {
+func (h *actorHarness) useClock(clock *testingclock.FakeClock) {
 	h.controller.actorRuntime.mu.Lock()
 	defer h.controller.actorRuntime.mu.Unlock()
-	h.controller.actorRuntime.now = clock.now
+	h.controller.actorRuntime.now = clock.Now
 }
 
 // openBreaker opens the runtime's breaker as an unavailable answer at now
@@ -129,7 +108,7 @@ func (h *actorHarness) pendingWith(n int, text string) []string {
 func TestActorBreaker(t *testing.T) {
 	const steps = 5
 	h := newActorHarness(t, ownSteps(steps), pollHourly)
-	clock := newTestClock()
+	clock := testingclock.NewFakeClock(time.Now())
 	h.useClock(clock)
 	h.readyForStarts()
 
@@ -143,7 +122,7 @@ func TestActorBreaker(t *testing.T) {
 	assert.Equal(t, steps, runtimeCalls(h.rt)-before, "the starts were out together when the first timed out")
 	assert.Len(t, h.pendingWith(steps, "rpc error: code = DeadlineExceeded"), steps)
 
-	clock.advance(29 * time.Second)
+	clock.Step(29 * time.Second)
 	before = runtimeCalls(h.rt)
 	h.reconcile()
 	assert.Equal(t, before, runtimeCalls(h.rt), "no call while the breaker is open")
@@ -159,7 +138,7 @@ func TestActorBreaker(t *testing.T) {
 	h.reconcile()
 	assert.Equal(t, wfv1.NodeSucceeded, h.node("pod").Phase, "the pod step runs as usual")
 
-	clock.advance(2 * time.Second)
+	clock.Step(2 * time.Second)
 	before = runtimeCalls(h.rt)
 	h.reconcile()
 	assert.Equal(t, 1, runtimeCalls(h.rt)-before, "one probe")
@@ -174,22 +153,22 @@ func TestActorBreaker(t *testing.T) {
 // for twice as long.
 func TestActorBreakerProbeFails(t *testing.T) {
 	h := newActorHarness(t, ownSteps(1), pollHourly)
-	clock := newTestClock()
+	clock := testingclock.NewFakeClock(time.Now())
 	h.useClock(clock)
 	h.readyForStarts()
-	h.openBreaker(clock.now())
+	h.openBreaker(clock.Now())
 
-	clock.advance(30 * time.Second)
+	clock.Step(30 * time.Second)
 	h.rt.FailNext(fake.OpStart, unavailableErr())
 	before := runtimeCalls(h.rt)
 	h.reconcile()
 	assert.Equal(t, 1, runtimeCalls(h.rt)-before, "the probe")
 
-	clock.advance(59 * time.Second)
+	clock.Step(59 * time.Second)
 	h.reconcile()
 	assert.Equal(t, before+1, runtimeCalls(h.rt), "the window doubled")
 
-	clock.advance(time.Second)
+	clock.Step(time.Second)
 	h.reconcile()
 	assert.NotNil(t, h.node("a0").ActorTask)
 }
@@ -206,9 +185,9 @@ func TestActorBreakerPodOnlyWorkflow(t *testing.T) {
     container:
       image: argoproj/argosay:v2
 `))
-	clock := newTestClock()
+	clock := testingclock.NewFakeClock(time.Now())
 	h.useClock(clock)
-	h.openBreaker(clock.now())
+	h.openBreaker(clock.Now())
 	h.reconcile()
 	makePodsPhase(h.ctx(), h.woc, apiv1.PodSucceeded)
 	h.reconcile()
@@ -221,19 +200,19 @@ func TestActorBreakerPodOnlyWorkflow(t *testing.T) {
 // finalizer and its actors, and they are deleted once it closes.
 func TestActorBreakerDefersCleanup(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
-	clock := newTestClock()
+	clock := testingclock.NewFakeClock(time.Now())
 	h.useClock(clock)
 	h.runStep("create")
 	h.endLastStep("join")
 	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
 
-	h.openBreaker(clock.now())
+	h.openBreaker(clock.Now())
 	h.reconcile()
 	assert.Contains(t, h.stored().Finalizers, common.FinalizerActors, "the finalizer stays while the actors can't be deleted")
 	assert.Zero(t, countCalls(h.rt, fake.OpDelete))
 	assert.Len(t, h.rt.Actors("default"), 1)
 
-	clock.advance(30 * time.Second)
+	clock.Step(30 * time.Second)
 	h.reconcile()
 	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
 	assert.Empty(t, h.rt.Actors("default"))

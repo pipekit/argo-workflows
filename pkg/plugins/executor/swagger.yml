@@ -43,7 +43,7 @@ definitions:
     ActorTemplate:
         description: |-
             An actor keeps its memory, files and processes from one step to the next.
-            Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise a workflow with one is refused.
+            Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise the controller fails a workflow with one, which lint and the Argo Server may have accepted.
             Beta: may change in incompatible ways in future minor releases.
             See https://argo-workflows.readthedocs.io/en/latest/actor-template/
         properties:
@@ -80,11 +80,13 @@ definitions:
                     ForkFrom starts this step's actor as a copy of the actor of that key.
                     With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.
                     Without Key, the copy is a one-off actor.
+                    The step fails if no step has created the actor to copy.
                     +optional
                 type: string
             image:
                 description: |-
-                    Image is the image the actor is created from.
+                    Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.
+                    If the step reuses an existing actor, it must be the image that actor was created from.
                     It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.
                     +optional
                 type: string
@@ -94,6 +96,7 @@ definitions:
                     Each workflow has its own keys.
                     With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.
                     Without them, the step reuses the actor, and fails if no step has created it.
+                    An actor that a step has run in is not created again if it goes missing: the step then fails.
                     Without Key, the step runs in a one-off actor, deleted when the step finishes.
                     +optional
                 type: string

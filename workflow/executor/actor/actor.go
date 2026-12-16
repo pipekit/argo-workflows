@@ -207,9 +207,6 @@ func (t Task) config(paths executor.TaskPaths) executor.TaskConfig {
 		Deadline:            timeOf(t.Deadline),
 		TraceContext:        t.TraceContext,
 	}
-	if t.GracePeriod != nil {
-		cfg.TerminationGracePeriod = t.GracePeriod.Duration
-	}
 	cfg.MonitorProgress(filepath.Join(paths.VarRunArgo, "progress"), t.ProgressPatchTickDuration, t.ProgressFileTickDuration)
 	return cfg
 }

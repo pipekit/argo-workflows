@@ -327,7 +327,7 @@ func TestHandOutGivesArtifactsBySignedURL(t *testing.T) {
 	withLogs.ArchiveLocation.ArchiveLogs = new(true)
 	ts.Spec.Tasks["wf-1"] = withLogs
 	deadline := metav1.NewTime(time.Now().Add(time.Hour))
-	ts.Spec.ActorDispatch["wf-1"] = wfv1.ActorTask{ActorName: "a-1", Scope: testAtespace, Deadline: &deadline, GracePeriod: &metav1.Duration{Duration: 10 * time.Second}}
+	ts.Spec.ActorDispatch["wf-1"] = wfv1.ActorTask{ActorName: "a-1", Scope: testAtespace, Deadline: &deadline}
 	bad := artifactTemplate(s3Bucket("minio:9000", "us-east-1", true))
 	bad.ArchiveLocation.S3.UseSDKCreds = true
 	ts.Spec.Tasks["wf-2"] = bad
@@ -340,16 +340,16 @@ func TestHandOutGivesArtifactsBySignedURL(t *testing.T) {
 	in := parseURL(t, task.Template.Inputs.Artifacts[0])
 	expires, err := strconv.Atoi(in.Query().Get("X-Amz-Expires"))
 	require.NoError(t, err)
-	assert.InDelta(t, 3610, expires, 5, "valid until the deadline plus grace")
+	assert.InDelta(t, 3630, expires, 5, "valid until the deadline plus grace")
 	expires, err = strconv.Atoi(parseURL(t, task.Template.Outputs.Artifacts[0]).Query().Get("X-Amz-Expires"))
 	require.NoError(t, err)
-	assert.InDelta(t, 3640, expires, 5, "outputs: valid until the deadline plus grace plus uploadSlack")
+	assert.InDelta(t, 3660, expires, 5, "outputs: valid until the deadline plus grace plus uploadSlack")
 	require.NotNil(t, task.Template.ArchiveLocation)
 	logArt := wfv1.Artifact{Name: "main-logs", ArtifactLocation: *task.Template.ArchiveLocation}
 	logArt.ArchiveLogs = nil
 	expires, err = strconv.Atoi(parseURL(t, logArt).Query().Get("X-Amz-Expires"))
 	require.NoError(t, err)
-	assert.InDelta(t, 3640, expires, 5, "main's log: valid until the deadline plus grace plus uploadSlack")
+	assert.InDelta(t, 3660, expires, 5, "main's log: valid until the deadline plus grace plus uploadSlack")
 
 	out := task.Template.Outputs.Artifacts[0]
 	resp = h.writeResult("a-1", "wf-1", wfv1.NodeResult{Phase: wfv1.NodeSucceeded, Outputs: &wfv1.Outputs{Artifacts: []wfv1.Artifact{out, logArt}}})

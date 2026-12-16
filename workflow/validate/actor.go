@@ -273,18 +273,8 @@ func checkActorNotImplemented(tmpl *wfv1.Template) error {
 			return err
 		}
 	}
-	for _, art := range tmpl.Inputs.Artifacts {
-		// A raw input artifact's data is in the template, so it needs no
-		// store.
-		if art.Raw != nil {
-			continue
-		}
-		if err := checkActorArtifactKind(prefix+".inputs.artifacts."+art.Name, &art.ArtifactLocation); err != nil {
-			return err
-		}
-	}
-	for _, art := range tmpl.Outputs.Artifacts {
-		if err := checkActorArtifactKind(prefix+".outputs.artifacts."+art.Name, &art.ArtifactLocation); err != nil {
+	for kind, art := range actors.StoredArtifacts(tmpl) {
+		if err := checkActorArtifactKind(prefix+"."+kind+".artifacts."+art.Name, &art.ArtifactLocation); err != nil {
 			return err
 		}
 	}
@@ -350,21 +340,15 @@ func (tctx *templateValidationCtx) checkActorRuntime(tmpl *wfv1.Template) error 
 // controller checks that at the workflow's first reconcile, with the archive
 // location, and before a step starts for what is substituted.
 func checkActorStores(tmpl *wfv1.Template, substrate *config.SubstrateConfig) error {
-	check := func(kind string, artifacts wfv1.Artifacts) error {
-		for _, art := range artifacts {
-			if art.S3 == nil || art.S3.Endpoint == "" || isTemplated(art.S3.Endpoint+art.S3.Bucket) {
-				continue
-			}
-			if _, err := actors.S3StoreEgress(art.S3.S3Bucket, substrate); err != nil {
-				return errors.Errorf(errors.CodeBadRequest, "templates.%s.%s.artifacts.%s: %v", tmpl.Name, kind, art.Name, err)
-			}
+	for kind, art := range actors.StoredArtifacts(tmpl) {
+		if art.S3 == nil || art.S3.Endpoint == "" || isTemplated(art.S3.Endpoint+art.S3.Bucket) {
+			continue
 		}
-		return nil
+		if _, err := actors.S3StoreEgress(art.S3.S3Bucket, substrate); err != nil {
+			return errors.Errorf(errors.CodeBadRequest, "templates.%s.%s.artifacts.%s: %v", tmpl.Name, kind, art.Name, err)
+		}
 	}
-	if err := check("inputs", tmpl.Inputs.Artifacts); err != nil {
-		return err
-	}
-	return check("outputs", tmpl.Outputs.Artifacts)
+	return nil
 }
 
 // checkActorPool refuses a literal actor-pool annotation, on the template or

@@ -928,7 +928,7 @@ type Template struct {
 	Pool *Pool `json:"pool,omitempty" protobuf:"bytes,48,opt,name=pool"`
 
 	// Actor runs a command in an Agent Substrate actor instead of a pod.
-	// Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused.
+	// Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template.
 	// See https://argo-workflows.readthedocs.io/en/latest/actor-template/
 	// +optional
 	Actor *ActorTemplate `json:"actor,omitempty" protobuf:"bytes,49,opt,name=actor"`
@@ -2972,6 +2972,12 @@ func (n *NodeStatus) GetOutputs() *Outputs {
 // IsActiveSuspendNode returns whether this node is an active suspend node
 func (n *NodeStatus) IsActiveSuspendNode() bool {
 	return n.Type == NodeTypeSuspend && n.Phase == NodeRunning
+}
+
+// IsExecutorNode reports whether the node is a step that the executor runs,
+// in a pod or in an actor.
+func (n *NodeStatus) IsExecutorNode() bool {
+	return n.Type == NodeTypePod || n.Type == NodeTypeActor
 }
 
 // IsTaskSetNode reports whether the node's task is handed out through the

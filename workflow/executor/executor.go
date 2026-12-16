@@ -136,11 +136,7 @@ type WorkflowExecutor struct {
 	Deadline            time.Time
 	// activeDeadline is TaskConfig.ActiveDeadline.
 	activeDeadline time.Time
-	// taskGracePeriod is how long the task's processes get between SIGTERM
-	// and SIGKILL when it is stopped: TaskConfig.TerminationGracePeriod,
-	// or the process's ProcessConfig.TerminationGracePeriod without one.
-	taskGracePeriod time.Duration
-	progressFile    string
+	progressFile   string
 	// annotationPatchTickDuration is how often progress is reported and
 	// readProgressFileTickDuration how often the progress file is read;
 	// progress is monitored only when both are set.
@@ -194,11 +190,7 @@ type ProcessConfig struct {
 	// InstanceID labels task results with the controller instance (ARGO_INSTANCE_ID).
 	InstanceID string
 	// TerminationGracePeriod mirrors the pod spec's terminationGracePeriodSeconds
-	// (ARGO_TERMINATION_GRACE_PERIOD_SECONDS). It is the grace period of the
-	// process's tasks that have none of their own
-	// (TaskConfig.TerminationGracePeriod), and the pod's own: a hot worker
-	// releases its task by the end of it, whatever the task's own grace
-	// period, because the kubelet kills the whole pod then.
+	// (ARGO_TERMINATION_GRACE_PERIOD_SECONDS).
 	TerminationGracePeriod time.Duration
 	// ArtifactPluginNames is the comma-separated list written by the controller
 	// (ARGO_ARTIFACT_PLUGIN_NAMES); split with common.SplitPluginNames.
@@ -251,12 +243,6 @@ type TaskConfig struct {
 	// covers what the kubelet enforces for a pod through
 	// activeDeadlineSeconds.
 	Deadline time.Time
-	// TerminationGracePeriod is how long the task's processes get between
-	// SIGTERM and SIGKILL when the task is stopped, at its deadline or when
-	// it is interrupted, and when its containers are killed. Zero means the
-	// process's (ProcessConfig.TerminationGracePeriod), which is all a pod
-	// has: the pod's terminationGracePeriodSeconds.
-	TerminationGracePeriod time.Duration
 	// ActiveDeadline is when the task's activeDeadlineSeconds end, if that
 	// is what Deadline is: a worker stops the task then, as the kubelet
 	// stops a pod, and fails it with the kubelet's message rather than
@@ -410,7 +396,6 @@ func (p *Process) NewExecutor(task Task, layout Layout, sink ResultSink) *Workfl
 		IncludeScriptOutput:          cfg.IncludeScriptOutput,
 		Deadline:                     cfg.Deadline,
 		activeDeadline:               cfg.ActiveDeadline,
-		taskGracePeriod:              cmp.Or(cfg.TerminationGracePeriod, p.terminationGracePeriod),
 		progressFile:                 cfg.ProgressFile,
 		annotationPatchTickDuration:  cfg.ProgressPatchTickDuration,
 		readProgressFileTickDuration: cfg.ProgressFileTickDuration,
@@ -1749,7 +1734,7 @@ func (we *WorkflowExecutor) monitorDeadline(ctx context.Context, containerNames 
 func (we *WorkflowExecutor) killContainers(ctx context.Context, containerNames []string) {
 	logger := logging.RequireLoggerFromContext(ctx)
 	logger.WithField("containerNames", containerNames).Info(ctx, "Killing containers")
-	if err := we.RuntimeExecutor.Kill(ctx, containerNames, we.taskGracePeriod); err != nil {
+	if err := we.RuntimeExecutor.Kill(ctx, containerNames, we.terminationGracePeriod); err != nil {
 		logger.WithField("containerNames", containerNames).WithError(err).Warn(ctx, "Failed to kill")
 	}
 }
@@ -1779,7 +1764,7 @@ func (we *WorkflowExecutor) KillArtifactSidecars(ctx context.Context) error {
 	}
 	artifactSidecars := common.SplitPluginNames(we.artifactPluginNames)
 	logger.WithFields(logging.Fields{"numSidecars": len(artifactSidecars), "artifactSidecars": artifactSidecars}).Info(ctx, "killing artifact sidecars")
-	err := we.RuntimeExecutor.Kill(ctx, artifactSidecars, we.taskGracePeriod)
+	err := we.RuntimeExecutor.Kill(ctx, artifactSidecars, we.terminationGracePeriod)
 	if err != nil {
 		logger.WithError(err).WithFields(logging.Fields{"artifactSidecars": artifactSidecars}).Error(ctx, "failed to kill artifact sidecars")
 		return err

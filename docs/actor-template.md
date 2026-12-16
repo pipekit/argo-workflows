@@ -133,7 +133,7 @@ An input artifact's path must be absolute, and must not be `/`, overlap `/argo-t
 | Strategy | Keyed actors at completion |
 |---|---|
 | `OnWorkflowCompletion` (default) | Deleted, without a snapshot of what the last step left. |
-| `Retain` | Suspended, so they use storage only, and released: `status.actors` records them as `Released`, and the workflow controller never touches them again. |
+| `Retain` | Suspended, so they use storage only, and released: `status.actors` records them as `Released`, and the workflow controller never touches them again. An actor that has crashed is left as it is and stays `Crashed`. |
 
 An actor without a key is deleted when its step ends, whatever the strategy.
 A workflow is not deleted until its actors are deleted or released: the workflow controller adds the `workflows.argoproj.io/actors` finalizer and removes it once it is done with them.

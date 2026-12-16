@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
@@ -27,6 +28,7 @@ import (
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	argofake "github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned/fake"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors/substrate/fakesubstrate"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor/actor"
 )
@@ -47,7 +49,7 @@ type harness struct {
 	//nolint:containedctx // the test's, for its requests
 	ctx    context.Context
 	client *argofake.Clientset
-	issuer *testIssuer
+	issuer *fakesubstrate.Issuer
 	server *Server
 	url    string
 }
@@ -63,8 +65,8 @@ func newHarness(t *testing.T, objs ...runtime.Object) *harness {
 		obj.CreationTimestamp = metav1.Now()
 		return false, nil, nil
 	})
-	issuer := newTestIssuer(t)
-	auth, err := newJWTAuthenticator(issuer.url(), issuer.trustBundle, testAudience)
+	issuer, _, trustBundle := fakesubstrate.StartIssuer(t)
+	auth, err := newJWTAuthenticator(issuer.URL, trustBundle, testAudience)
 	require.NoError(t, err)
 	// The fake clientset's watches don't resume from the list's resource
 	// version: wait for both watches, so no change is missed.
@@ -105,12 +107,14 @@ func (h *harness) token(actorName string) string {
 
 // tokenIn is a valid token for the actor of atespace.
 func (h *harness) tokenIn(atespace, actorName string) string {
-	return h.issuer.token(h.t, tokenClaims{
-		issuer:   h.issuer.url(),
-		subject:  "actor/" + atespace + "/" + actorName,
-		audience: testAudience,
-		expiry:   time.Now().Add(5 * time.Minute),
-	})
+	return sign(h.t, h.issuer, h.issuer.Claims(atespace, actorName, testAudience, 5*time.Minute))
+}
+
+func sign(t *testing.T, issuer *fakesubstrate.Issuer, claims jwt.Claims) string {
+	t.Helper()
+	token, err := issuer.Sign(claims)
+	require.NoError(t, err)
+	return token
 }
 
 // response is an answer to a request.
@@ -212,46 +216,41 @@ func existingResult(nodeID string, complete bool) *wfv1.WorkflowTaskResult {
 
 func TestTokenChecks(t *testing.T) {
 	h := newHarness(t, taskSet(nil))
-	valid := tokenClaims{
-		issuer:   h.issuer.url(),
-		subject:  "actor/" + testAtespace + "/a-1",
-		audience: testAudience,
-		expiry:   time.Now().Add(5 * time.Minute),
-	}
-	other := newTestIssuer(t)
+	valid := h.issuer.Claims(testAtespace, "a-1", testAudience, 5*time.Minute)
+	other, _, _ := fakesubstrate.StartIssuer(t)
 	tests := []struct {
 		name   string
 		token  func() string
 		status int
 		msg    string
 	}{
-		{"valid", func() string { return h.issuer.token(t, valid) }, http.StatusNoContent, ""},
+		{"valid", func() string { return sign(t, h.issuer, valid) }, http.StatusNoContent, ""},
 		{"no token", func() string { return "" }, http.StatusUnauthorized, "no actor token"},
 		{"another workflow's audience", func() string {
 			c := valid
-			c.audience = "argo-agent:another-uid"
-			return h.issuer.token(t, c)
+			c.Audience = jwt.Audience{"argo-agent:another-uid"}
+			return sign(t, h.issuer, c)
 		}, http.StatusUnauthorized, "expected audience"},
 		{"another issuer", func() string {
 			c := valid
-			c.issuer = other.url()
-			return other.token(t, c)
+			c.Issuer = other.URL
+			return sign(t, other, c)
 		}, http.StatusUnauthorized, "not valid"},
 		{"another issuer, the right key", func() string {
 			c := valid
-			c.issuer = other.url()
-			return h.issuer.token(t, c)
+			c.Issuer = other.URL
+			return sign(t, h.issuer, c)
 		}, http.StatusUnauthorized, "issued by a different provider"},
-		{"another issuer's key", func() string { return other.token(t, valid) }, http.StatusUnauthorized, "not valid"},
+		{"another issuer's key", func() string { return sign(t, other, valid) }, http.StatusUnauthorized, "not valid"},
 		{"expired", func() string {
 			c := valid
-			c.expiry = time.Now().Add(-time.Minute)
-			return h.issuer.token(t, c)
+			c.Expiry = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+			return sign(t, h.issuer, c)
 		}, http.StatusUnauthorized, "expired"},
 		{"not an actor", func() string {
 			c := valid
-			c.subject = "system:serviceaccount:my-ns:default"
-			return h.issuer.token(t, c)
+			c.Subject = "system:serviceaccount:my-ns:default"
+			return sign(t, h.issuer, c)
 		}, http.StatusUnauthorized, "doesn't name an actor"},
 	}
 	for _, tt := range tests {
@@ -278,9 +277,9 @@ func (h *harness) serve(method, path, body string) *httptest.ResponseRecorder {
 // answered 503, which the executor tries again, not refused.
 func TestIssuerUnreachable(t *testing.T) {
 	h := newHarness(t, taskSet(nil))
-	down := newTestIssuer(t)
-	down.server.Close()
-	auth, err := newJWTAuthenticator(down.url(), down.trustBundle, testAudience)
+	down, server, trustBundle := fakesubstrate.StartIssuer(t)
+	server.Close()
+	auth, err := newJWTAuthenticator(down.URL, trustBundle, testAudience)
 	require.NoError(t, err)
 	h.server.auth = auth
 	w := h.serve(http.MethodGet, actor.TaskPath, "")
@@ -472,7 +471,6 @@ func TestTaskDeadlines(t *testing.T) {
 		Scope:                     testAtespace,
 		Deadline:                  &later,
 		IncludeScriptOutput:       true,
-		GracePeriod:               &metav1.Duration{Duration: 7 * time.Second},
 		TraceContext:              map[string]string{"traceparent": "00-abc-def-01"},
 		ProgressPatchTickDuration: &metav1.Duration{Duration: time.Second},
 		ProgressFileTickDuration:  &metav1.Duration{Duration: 2 * time.Second},
@@ -488,7 +486,6 @@ func TestTaskDeadlines(t *testing.T) {
 	require.NotNil(t, task)
 	assert.Equal(t, later.Time, task.Deadline.Time)
 	assert.True(t, task.IncludeScriptOutput)
-	assert.Equal(t, 7*time.Second, task.GracePeriod.Duration)
 	assert.Equal(t, map[string]string{"traceparent": "00-abc-def-01"}, task.TraceContext)
 	assert.Equal(t, time.Second, task.ProgressPatchTickDuration.Duration)
 	assert.Equal(t, 2*time.Second, task.ProgressFileTickDuration.Duration)

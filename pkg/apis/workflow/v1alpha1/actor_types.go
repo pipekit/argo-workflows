@@ -9,7 +9,7 @@ import (
 
 // ActorTemplate runs a command in an Agent Substrate actor instead of a pod.
 // An actor keeps its memory, files and processes from one step to the next.
-// Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise a workflow with one is refused.
+// Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise the controller fails a workflow with one, which lint and the Argo Server may have accepted.
 // Beta: may change in incompatible ways in future minor releases.
 // See https://argo-workflows.readthedocs.io/en/latest/actor-template/
 type ActorTemplate struct {
@@ -17,6 +17,7 @@ type ActorTemplate struct {
 	// Each workflow has its own keys.
 	// With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.
 	// Without them, the step reuses the actor, and fails if no step has created it.
+	// An actor that a step has run in is not created again if it goes missing: the step then fails.
 	// Without Key, the step runs in a one-off actor, deleted when the step finishes.
 	// +optional
 	Key string `json:"key,omitempty" protobuf:"bytes,1,opt,name=key"`
@@ -24,10 +25,12 @@ type ActorTemplate struct {
 	// ForkFrom starts this step's actor as a copy of the actor of that key.
 	// With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.
 	// Without Key, the copy is a one-off actor.
+	// The step fails if no step has created the actor to copy.
 	// +optional
 	ForkFrom string `json:"forkFrom,omitempty" protobuf:"bytes,2,opt,name=forkFrom"`
 
-	// Image is the image the actor is created from.
+	// Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.
+	// If the step reuses an existing actor, it must be the image that actor was created from.
 	// It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.
 	// +optional
 	Image string `json:"image,omitempty" protobuf:"bytes,3,opt,name=image"`
@@ -59,20 +62,22 @@ type ActorTemplate struct {
 	// +optional
 	Env []apiv1.EnvVar `json:"env,omitempty" patchStrategy:"merge" patchMergeKey:"name" protobuf:"bytes,8,rep,name=env"`
 
-	// Resources are the actor's CPU and memory, used when the actor is created from Image.
+	// Resources are the CPU and memory of the actor created from Image, and can only be set with it.
+	// For each, the limit is used, or the request if there is no limit.
 	// The whole size is reserved for the actor for as long as it runs, whether or not the step uses it.
 	// Only cpu and memory are allowed.
 	// +optional
 	Resources apiv1.ResourceRequirements `json:"resources,omitempty" protobuf:"bytes,9,opt,name=resources"`
 }
 
-// ActorGC says what happens to a workflow's keyed actors when it completes.
+// ActorGC says what happens to a workflow's keyed actors when it completes, or is deleted before that.
 // An actor without a key is always deleted when its step finishes.
 type ActorGC struct {
 	// Strategy is OnWorkflowCompletion, the default, or Retain.
 	// With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes.
-	// With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors.
-	// Nothing deletes a released actor, and no other workflow can reuse one.
+	// With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released.
+	// An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed.
+	// Nothing deletes the actors that are left, and no other workflow can reuse one.
 	// +kubebuilder:validation:Enum="";OnWorkflowCompletion;Retain
 	// +optional
 	Strategy ActorGCStrategy `json:"strategy,omitempty" protobuf:"bytes,1,opt,name=strategy,casttype=ActorGCStrategy"`
@@ -85,7 +90,7 @@ const (
 	// ActorGCOnWorkflowCompletion deletes the keyed actors when the workflow completes.
 	// It is the default.
 	ActorGCOnWorkflowCompletion ActorGCStrategy = "OnWorkflowCompletion"
-	// ActorGCRetain suspends and releases the keyed actors when the workflow completes: Argo stops tracking them, and nothing deletes them.
+	// ActorGCRetain suspends the keyed actors when the workflow completes, and leaves them in the runtime: Argo stops tracking them, and nothing deletes them.
 	ActorGCRetain ActorGCStrategy = "Retain"
 )
 
@@ -100,6 +105,7 @@ const (
 	ActorDeleted   ActorState = "Deleted"
 	// ActorReleased is a keyed actor left suspended when its workflow completed, under actorGC Retain.
 	// Argo does not track it.
+	// One that had crashed stays Crashed.
 	ActorReleased ActorState = "Released"
 )
 
@@ -116,15 +122,16 @@ type ActorStatus struct {
 	// Scope is the runtime's isolation scope the actor runs in: an atespace on Agent Substrate.
 	Scope string `json:"scope" protobuf:"bytes,3,opt,name=scope"`
 
-	// State is the actor's lifecycle state: Creating, Running, Suspended, Crashed, Deleted, or Released when actorGC Retain left the actor at the workflow's completion.
+	// State is the actor's lifecycle state: Creating, Running, Suspended, Crashed, Deleted, or Released when actorGC Retain left the actor suspended at the workflow's completion.
+	// Retain leaves a crashed actor too, whose state stays Crashed.
 	State ActorState `json:"state" protobuf:"bytes,4,opt,name=state,casttype=ActorState"`
 
-	// StepCount is how many steps have run in the actor so far.
+	// StepCount is how many steps have been given to the actor so far, counting each attempt of a retried step.
 	// It goes back to 0 when the step that created the actor has a retryStrategy and fails, because the actor is then deleted and its key reads as never created.
 	// +optional
 	StepCount int32 `json:"stepCount,omitempty" protobuf:"varint,5,opt,name=stepCount"`
 
-	// LastNodeID is the ID of the node that last used the actor.
+	// LastNodeID is the ID of the node that uses the actor, or that last used it.
 	// +optional
 	LastNodeID string `json:"lastNodeID,omitempty" protobuf:"bytes,6,opt,name=lastNodeID"`
 
@@ -137,7 +144,7 @@ type ActorStatus struct {
 	// +optional
 	Resources *ActorResources `json:"resources,omitempty" protobuf:"bytes,8,opt,name=resources"`
 
-	// Image is the image the actor was created from, recorded when it is created.
+	// Image is the image the actor was created from, or that of the actor it was forked from, recorded when it is created.
 	// An actor's image never changes.
 	// +optional
 	Image string `json:"image,omitempty" protobuf:"bytes,9,opt,name=image"`
@@ -154,7 +161,7 @@ type ActorResources struct {
 
 // ActorCheckpoint records the checkpoint a retried step restarts from.
 type ActorCheckpoint struct {
-	// NodeID is the ID of the node the checkpoint was taken for.
+	// NodeID is the ID of the retried step's Retry node, whose attempts the checkpoint is for.
 	NodeID string `json:"nodeID" protobuf:"bytes,1,opt,name=nodeID"`
 
 	// Generation is the runtime's generation of the actor snapshot that is the checkpoint, which a failed attempt's actor is reverted to.
@@ -198,10 +205,6 @@ type ActorTask struct {
 	// Deadline is the task's absolute deadline: the earliest of the workflow deadline (except for exit handler tasks), the retry strategy's maxDuration, the node's start plus the template's timeout, and the time the task was offered plus the template's activeDeadlineSeconds.
 	// +optional
 	Deadline *metav1.Time `json:"deadline,omitempty" protobuf:"bytes,3,opt,name=deadline"`
-
-	// GracePeriod is how long the task has to stop once interrupted, before it is killed.
-	// +optional
-	GracePeriod *metav1.Duration `json:"gracePeriod,omitempty" protobuf:"bytes,4,opt,name=gracePeriod"`
 
 	// TraceContext is the W3C trace context the task's spans continue.
 	// +optional

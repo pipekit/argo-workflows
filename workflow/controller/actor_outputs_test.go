@@ -2,22 +2,13 @@ package controller
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
-	"encoding/pem"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
@@ -28,6 +19,7 @@ import (
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	argofake "github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned/fake"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors/substrate/fakesubstrate"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor/actor"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor/actoragent"
@@ -293,62 +285,18 @@ func TestArtifactGCCollectsLateActorOutputs(t *testing.T) {
 	assert.Contains(t, collected, "main-logs")
 }
 
-// actorTokens is an issuer of actor tokens, as Agent Substrate's.
-type actorTokens struct {
-	*httptest.Server
-	key *ecdsa.PrivateKey
-}
-
-func newActorTokens(t *testing.T) *actorTokens {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	iss := &actorTokens{key: key}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": iss.URL, "jwks_uri": iss.URL + "/keys", "id_token_signing_alg_values_supported": []string{"ES256"}})
-	})
-	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "test", Algorithm: string(jose.ES256), Use: "sig"}}})
-	})
-	iss.Server = httptest.NewTLSServer(mux)
-	t.Cleanup(iss.Close)
-	return iss
-}
-
-// trustBundle is the path of a PEM file with the issuer's certificate.
-func (iss *actorTokens) trustBundle(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "trust-bundle.pem")
-	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: iss.Certificate().Raw}), 0o600))
-	return path
-}
-
-// token names the actor of the atespace argo-default, for audience.
-func (iss *actorTokens) token(t *testing.T, audience, actorName string) string {
-	t.Helper()
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: iss.key}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "test"))
-	require.NoError(t, err)
-	raw, err := jwt.Signed(signer).Claims(jwt.Claims{
-		Issuer: iss.URL, Subject: "actor/argo-default/" + actorName, Audience: jwt.Audience{audience},
-		Expiry: jwt.NewNumericDate(time.Now().Add(5 * time.Minute)), IssuedAt: jwt.NewNumericDate(time.Now()),
-	}).Serialize()
-	require.NoError(t, err)
-	return raw
-}
-
 // startActorAgent serves the workflow's actor steps with a real argo-agent
 // on the harness's API, and returns a function that sends it a request as
 // the actor actorName's executor does, through the egress gateway.
 func (h *actorHarness) startActorAgent() func(method, path, actorName string, body any) (int, []byte) {
 	h.t.Helper()
-	tokens := newActorTokens(h.t)
+	issuer, _, trustBundle := fakesubstrate.StartIssuer(h.t)
 	server, err := actoragent.New(actoragent.Config{
 		Namespace:    h.wf.Namespace,
 		WorkflowName: h.wf.Name,
 		WorkflowUID:  h.wf.UID,
-		IssuerURL:    tokens.URL,
-		TrustBundle:  tokens.trustBundle(h.t),
+		IssuerURL:    issuer.URL,
+		TrustBundle:  trustBundle,
 		Audience:     "test",
 		Client:       h.controller.wfclientset,
 		KubeClient:   h.controller.kubeclientset,
@@ -370,7 +318,9 @@ func (h *actorHarness) startActorAgent() func(method, path, actorName string, bo
 		req, err := http.NewRequestWithContext(h.t.Context(), method, "http://"+listener.Addr().String()+path, bytes.NewReader(data))
 		require.NoError(h.t, err)
 		req.Header.Set(actor.ProtocolHeader, actor.ProtocolVersion)
-		req.Header.Set("Authorization", "Bearer "+tokens.token(h.t, "test", actorName))
+		token, err := issuer.Sign(issuer.Claims("argo-default", actorName, "test", 5*time.Minute))
+		require.NoError(h.t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(h.t, err)
 		defer func() { _ = resp.Body.Close() }()

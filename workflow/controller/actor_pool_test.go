@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,162 +46,6 @@ func (h *actorRuntimeHolder) currentPool() *actorcalls.Pool {
 func waitActorPool(t *testing.T, controller *WorkflowController) {
 	t.Helper()
 	require.Eventually(t, func() bool { return actorPoolOutstanding(controller) == 0 }, 10*time.Second, time.Millisecond, "the actor pool's calls return")
-}
-
-// gatedRuntime is a runtime whose calls to Agent Substrate, every call but
-// Agent, wait until its gate is open, so a test decides when the actor pool's
-// calls are made.
-type gatedRuntime struct {
-	actors.Runtime
-	mu   sync.Mutex
-	gate chan struct{}
-	// waiting counts the calls that have reached the gate, and atGate
-	// those waiting there now.
-	waiting atomic.Int32
-	atGate  atomic.Int32
-}
-
-func newGatedRuntime(rt actors.Runtime) *gatedRuntime {
-	return &gatedRuntime{Runtime: rt, gate: make(chan struct{})}
-}
-
-// setOpen opens or closes the gate.
-func (r *gatedRuntime) setOpen(open bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	select {
-	case <-r.gate:
-		if !open {
-			r.gate = make(chan struct{})
-		}
-	default:
-		if open {
-			close(r.gate)
-		}
-	}
-}
-
-func (r *gatedRuntime) pass(ctx context.Context) error {
-	r.waiting.Add(1)
-	r.atGate.Add(1)
-	defer r.atGate.Add(-1)
-	r.mu.Lock()
-	gate := r.gate
-	r.mu.Unlock()
-	select {
-	case <-gate:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (r *gatedRuntime) Start(ctx context.Context, req actors.StartRequest) (actors.StartResult, error) {
-	if err := r.pass(ctx); err != nil {
-		return actors.StartResult{}, err
-	}
-	return r.Runtime.Start(ctx, req)
-}
-
-func (r *gatedRuntime) Suspend(ctx context.Context, ref actors.ActorRef) error {
-	if err := r.pass(ctx); err != nil {
-		return err
-	}
-	return r.Runtime.Suspend(ctx, ref)
-}
-
-func (r *gatedRuntime) Checkpoint(ctx context.Context, ref actors.ActorRef) (int64, bool, error) {
-	if err := r.pass(ctx); err != nil {
-		return 0, false, err
-	}
-	return r.Runtime.Checkpoint(ctx, ref)
-}
-
-func (r *gatedRuntime) Revert(ctx context.Context, req actors.RevertRequest) error {
-	if err := r.pass(ctx); err != nil {
-		return err
-	}
-	return r.Runtime.Revert(ctx, req)
-}
-
-func (r *gatedRuntime) Delete(ctx context.Context, ref actors.ActorRef) error {
-	if err := r.pass(ctx); err != nil {
-		return err
-	}
-	return r.Runtime.Delete(ctx, ref)
-}
-
-func (r *gatedRuntime) Status(ctx context.Context, ref actors.ActorRef) (actors.Status, error) {
-	if err := r.pass(ctx); err != nil {
-		return actors.Status{}, err
-	}
-	return r.Runtime.Status(ctx, ref)
-}
-
-// blockingRuntime is a runtime whose calls to Agent Substrate, every call
-// but Agent, block until release is closed, as calls to a slow Agent
-// Substrate do.
-type blockingRuntime struct {
-	actors.Runtime
-	release chan struct{}
-	// calls counts the calls made, including those still blocked.
-	calls atomic.Int32
-}
-
-func newBlockingRuntime(rt actors.Runtime) *blockingRuntime {
-	return &blockingRuntime{Runtime: rt, release: make(chan struct{})}
-}
-
-func (r *blockingRuntime) block(ctx context.Context) error {
-	r.calls.Add(1)
-	select {
-	case <-r.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (r *blockingRuntime) Start(ctx context.Context, req actors.StartRequest) (actors.StartResult, error) {
-	if err := r.block(ctx); err != nil {
-		return actors.StartResult{}, err
-	}
-	return r.Runtime.Start(ctx, req)
-}
-
-func (r *blockingRuntime) Suspend(ctx context.Context, ref actors.ActorRef) error {
-	if err := r.block(ctx); err != nil {
-		return err
-	}
-	return r.Runtime.Suspend(ctx, ref)
-}
-
-func (r *blockingRuntime) Checkpoint(ctx context.Context, ref actors.ActorRef) (int64, bool, error) {
-	if err := r.block(ctx); err != nil {
-		return 0, false, err
-	}
-	return r.Runtime.Checkpoint(ctx, ref)
-}
-
-func (r *blockingRuntime) Revert(ctx context.Context, req actors.RevertRequest) error {
-	if err := r.block(ctx); err != nil {
-		return err
-	}
-	return r.Runtime.Revert(ctx, req)
-}
-
-func (r *blockingRuntime) Delete(ctx context.Context, ref actors.ActorRef) error {
-	if err := r.block(ctx); err != nil {
-		return err
-	}
-	return r.Runtime.Delete(ctx, ref)
-}
-
-func (r *blockingRuntime) Status(ctx context.Context, ref actors.ActorRef) (actors.Status, error) {
-	if err := r.block(ctx); err != nil {
-		return actors.Status{}, err
-	}
-	return r.Runtime.Status(ctx, ref)
 }
 
 // polledActorWorkflow is a Running workflow, named name, whose one actor
@@ -255,9 +98,9 @@ func TestActorCallsDoNotHoldWorkflowWorkers(t *testing.T) {
 	defer cancel()
 	inner := fake.New()
 	inner.AddNamespace("default", "argo-default")
-	rt := newBlockingRuntime(inner)
+	rt := fake.NewGated(inner)
 	controller.SetActorRuntime(ctx, rt, ActorSettings{crashPollInterval: time.Nanosecond})
-	defer close(rt.release)
+	defer rt.SetOpen(true)
 
 	workerCtx, stopWorkers := context.WithCancel(ctx)
 	defer stopWorkers()
@@ -266,7 +109,7 @@ func TestActorCallsDoNotHoldWorkflowWorkers(t *testing.T) {
 	}
 	// The informer queued both actor workflows when it listed them; each
 	// operation calls Agent Substrate, which does not answer.
-	require.Eventually(t, func() bool { return rt.calls.Load() >= workers }, 10*time.Second, 10*time.Millisecond, "both actor workflows call Agent Substrate")
+	require.Eventually(t, func() bool { return rt.Waiting.Load() >= workers }, 10*time.Second, 10*time.Millisecond, "both actor workflows call Agent Substrate")
 
 	pods := wfv1.MustUnmarshalWorkflow(`
 metadata:

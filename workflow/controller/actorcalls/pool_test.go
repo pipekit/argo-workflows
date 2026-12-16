@@ -1,17 +1,16 @@
 package actorcalls
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/argoproj/argo-workflows/v4/util/logging"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors"
@@ -19,27 +18,6 @@ import (
 )
 
 const actorImage = "my/agent@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-// testClock is a clock that moves only when told to. The pool reads it
-// from its goroutines.
-type testClock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func newTestClock() *testClock { return &testClock{t: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)} }
-
-func (c *testClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-func (c *testClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.t = c.t.Add(d)
-}
 
 func unavailableErr() error {
 	return actors.Unavailable(errors.New("rpc error: code = DeadlineExceeded desc = no answer from Agent Substrate within 10s"))
@@ -55,56 +33,13 @@ func countCalls(rt *fake.Runtime, op fake.Op) int {
 	return n
 }
 
-// gatedRuntime is a runtime whose Status calls wait until its gate is
-// open, so a test decides when the pool's calls are made.
-type gatedRuntime struct {
-	actors.Runtime
-	mu   sync.Mutex
-	gate chan struct{}
-	// waiting counts the calls that have reached the gate.
-	waiting atomic.Int32
-}
-
-func newGatedRuntime(rt actors.Runtime) *gatedRuntime {
-	return &gatedRuntime{Runtime: rt, gate: make(chan struct{})}
-}
-
-// setOpen opens or closes the gate.
-func (r *gatedRuntime) setOpen(open bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	select {
-	case <-r.gate:
-		if !open {
-			r.gate = make(chan struct{})
-		}
-	default:
-		if open {
-			close(r.gate)
-		}
-	}
-}
-
-func (r *gatedRuntime) Status(ctx context.Context, ref actors.ActorRef) (actors.Status, error) {
-	r.waiting.Add(1)
-	r.mu.Lock()
-	gate := r.gate
-	r.mu.Unlock()
-	select {
-	case <-gate:
-	case <-ctx.Done():
-		return actors.Status{}, ctx.Err()
-	}
-	return r.Runtime.Status(ctx, ref)
-}
-
 // newTestActorPool is a pool calling rt, with the breaker of a 10s
 // callTimeout on clock, that records the workflows it queues.
-func newTestActorPool(t *testing.T, rt actors.Runtime, clock *testClock) (*Pool, func() []string) {
+func newTestActorPool(t *testing.T, rt actors.Runtime, clock *testingclock.FakeClock) (*Pool, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var queued []string
-	pool := NewPool(logging.TestContext(t.Context()), rt, NewBreaker(10*time.Second), clock.now, func(key string) {
+	pool := NewPool(logging.TestContext(t.Context()), rt, NewBreaker(10*time.Second), clock.Now, func(key string) {
 		mu.Lock()
 		defer mu.Unlock()
 		queued = append(queued, key)
@@ -130,7 +65,7 @@ func waitPoolIdle(t *testing.T, pool *Pool) {
 func TestActorPoolOutcomes(t *testing.T) {
 	rt := fake.New()
 	rt.AddNamespace("default", "argo-default")
-	pool, queued := newTestActorPool(t, rt, newTestClock())
+	pool, queued := newTestActorPool(t, rt, testingclock.NewFakeClock(time.Now()))
 	calls := NewCaller(pool, "default/wf")
 	ref := actors.ActorRef{Namespace: "default", Scope: "argo-default", Name: "a"}
 	start := actors.StartRequest{Actor: ref, Image: actorImage}
@@ -173,10 +108,10 @@ func TestActorPoolOutcomes(t *testing.T) {
 // already queued, which return its error; once the window ends one call
 // goes through as the probe, and its answer closes it.
 func TestActorPoolBreaker(t *testing.T) {
-	clock := newTestClock()
+	clock := testingclock.NewFakeClock(time.Now())
 	inner := fake.New()
 	inner.AddNamespace("default", "argo-default")
-	gated := newGatedRuntime(inner)
+	gated := fake.NewGated(inner)
 	pool, _ := newTestActorPool(t, gated, clock)
 	calls := NewCaller(pool, "default/wf")
 	ref := func(i int) actors.ActorRef {
@@ -188,12 +123,12 @@ func TestActorPoolBreaker(t *testing.T) {
 		_, err := calls.Status("node", ref(i))
 		require.True(t, IsPending(err), err)
 	}
-	require.Eventually(t, func() bool { return gated.waiting.Load() == PoolSize }, 10*time.Second, time.Millisecond, "every goroutine's call is at the gate")
+	require.Eventually(t, func() bool { return gated.Waiting.Load() == PoolSize }, 10*time.Second, time.Millisecond, "every goroutine's call is at the gate")
 	pool.mu.Lock()
 	require.Len(t, pool.queue, 1)
 	pool.mu.Unlock()
-	pool.breaker.Record(false, unavailableErr(), clock.now())
-	gated.setOpen(true)
+	pool.breaker.Record(false, unavailableErr(), clock.Now())
+	gated.SetOpen(true)
 	waitPoolIdle(t, pool)
 	assert.Len(t, inner.Calls(), PoolSize, "the queued call is not made")
 	_, err := calls.Status("node", ref(PoolSize))
@@ -207,7 +142,7 @@ func TestActorPoolBreaker(t *testing.T) {
 	assert.Contains(t, err.Error(), "not calling the actor runtime for now", "none is queued while it is open")
 	assert.Len(t, inner.Calls(), PoolSize)
 
-	clock.advance(30 * time.Second)
+	clock.Step(30 * time.Second)
 	_, err = calls.Status("node", ref(0))
 	require.True(t, IsPending(err), "the probe")
 	_, err = calls.Status("node", ref(1))
@@ -223,7 +158,7 @@ func TestActorPoolBreaker(t *testing.T) {
 // An outcome no operation takes, as the workflow is gone, is dropped once it
 // is older than outcomeTTL, when another call is asked for.
 func TestActorPoolDropsOldOutcomes(t *testing.T) {
-	clock := newTestClock()
+	clock := testingclock.NewFakeClock(time.Now())
 	rt := fake.New()
 	rt.AddNamespace("default", "argo-default")
 	pool, _ := newTestActorPool(t, rt, clock)
@@ -242,10 +177,10 @@ func TestActorPoolDropsOldOutcomes(t *testing.T) {
 	_, err := calls.Status("node", a)
 	require.True(t, IsPending(err), err)
 	waitPoolIdle(t, pool)
-	clock.advance(outcomeTTL)
+	clock.Step(outcomeTTL)
 	ask()
 	assert.True(t, kept(), "kept for outcomeTTL")
-	clock.advance(time.Minute)
+	clock.Step(time.Minute)
 	ask()
 	assert.False(t, kept(), "then dropped")
 }
@@ -256,21 +191,21 @@ func TestActorPoolDropsOldOutcomes(t *testing.T) {
 func TestActorPoolStopReturnsDroppedCalls(t *testing.T) {
 	inner := fake.New()
 	inner.AddNamespace("default", "argo-default")
-	gated := newGatedRuntime(inner)
-	pool, queued := newTestActorPool(t, gated, newTestClock())
+	gated := fake.NewGated(inner)
+	pool, queued := newTestActorPool(t, gated, testingclock.NewFakeClock(time.Now()))
 	ask := func(wf, actor string) {
 		_, err := NewCaller(pool, "default/"+wf).Status("node", actors.ActorRef{Namespace: "default", Scope: "argo-default", Name: actor})
 		require.True(t, IsPending(err), err)
 	}
-	gated.setOpen(true)
+	gated.SetOpen(true)
 	ask("returned", "returned")
 	waitPoolIdle(t, pool)
-	gated.setOpen(false)
+	gated.SetOpen(false)
 	made := len(inner.Calls())
 	for i := range PoolSize {
 		ask(fmt.Sprintf("flight%d", i%2), fmt.Sprintf("flight%d", i))
 	}
-	require.Eventually(t, func() bool { return gated.waiting.Load() == PoolSize+1 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return gated.Waiting.Load() == PoolSize+1 }, 10*time.Second, time.Millisecond)
 	ask("flight0", "queued0")
 	ask("queued", "queued1")
 

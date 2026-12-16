@@ -47,8 +47,6 @@ spec:
                     deadline:
                       format: date-time
                       type: string
-                    gracePeriod:
-                      type: string
                     includeScriptOutput:
                       type: boolean
                     progressFileTickDuration:

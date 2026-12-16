@@ -25,11 +25,7 @@ package main
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -49,8 +45,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -116,7 +110,7 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tokens, err := fakesubstrate.NewIssuer(o.issuer)
 	if err != nil {
 		return err
 	}
@@ -126,8 +120,7 @@ func run(o options) error {
 		restConfig: restConfig,
 		snaps:      newSnapshots(),
 		opts:       o,
-		key:        key,
-		kid:        strconv.FormatInt(time.Now().UnixNano(), 36),
+		tokens:     tokens,
 		ips:        map[string]actorRef{},
 	}
 	for a := range strings.SplitSeq(o.atespaces, ",") {
@@ -143,7 +136,7 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	issuer := &http.Server{Addr: ":8443", Handler: f.issuerHandler(), TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
+	issuer := &http.Server{Addr: ":8443", Handler: tokens.Handler(), TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
 	gateway := &http.Server{Addr: ":3128", Handler: http.HandlerFunc(f.gateway), ReadHeaderTimeout: 10 * time.Second}
 	controls := &http.Server{Addr: ":8081", Handler: f.controlHandler(), ReadHeaderTimeout: 10 * time.Second}
 
@@ -176,9 +169,8 @@ type fake struct {
 	restConfig *rest.Config
 	snaps      *snapshots
 	opts       options
-
-	key *ecdsa.PrivateKey
-	kid string
+	// tokens signs the actor JWTs.
+	tokens *fakesubstrate.Issuer
 
 	// unavailable makes every control API call fail Unavailable.
 	unavailable atomic.Bool
@@ -383,45 +375,6 @@ func (f *fake) crash(ctx context.Context, ref actorRef, pod *apiv1.Pod) {
 	}
 }
 
-// issuerHandler serves the issuer's OpenID discovery document and keys.
-func (f *fake) issuerHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{
-			"issuer":                                f.opts.issuer,
-			"jwks_uri":                              f.opts.issuer + "/keys",
-			"id_token_signing_alg_values_supported": []string{string(jose.ES256)},
-			"subject_types_supported":               []string{"public"},
-			"response_types_supported":              []string{"id_token"},
-		})
-	})
-	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &f.key.PublicKey, KeyID: f.kid, Algorithm: string(jose.ES256), Use: "sig"}}})
-	})
-	return mux
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// token is an actor JWT naming the actor, for audience.
-func (f *fake) token(ref actorRef, audience string, lifetime time.Duration) (string, error) {
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: f.key}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", f.kid))
-	if err != nil {
-		return "", err
-	}
-	now := time.Now()
-	return jwt.Signed(signer).Claims(jwt.Claims{
-		Issuer:   f.opts.issuer,
-		Subject:  "actor/" + ref.atespace + "/" + ref.name,
-		Audience: jwt.Audience{audience},
-		IssuedAt: jwt.NewNumericDate(now),
-		Expiry:   jwt.NewNumericDate(now.Add(lifetime)),
-	}).Serialize()
-}
-
 // gateway forwards an actor pod's request if the actor's egress policy has
 // a rule for its host and port, applying the rule's actor JWT, and refuses
 // it otherwise: Agent Substrate denies egress no rule allows.
@@ -470,7 +423,7 @@ func (f *fake) gateway(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "the fake egress gateway supports actor JWT credentials only", http.StatusBadGateway)
 			return
 		}
-		token, err := f.token(ref, src.GetAudiences()[0], time.Duration(src.GetExpirationSeconds())*time.Second)
+		token, err := f.tokens.Sign(f.tokens.Claims(ref.atespace, ref.name, src.GetAudiences()[0], time.Duration(src.GetExpirationSeconds())*time.Second))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

@@ -633,18 +633,6 @@ func (m *ActorTask) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 			dAtA[i] = 0x2a
 		}
 	}
-	if m.GracePeriod != nil {
-		{
-			size, err := m.GracePeriod.MarshalToSizedBuffer(dAtA[:i])
-			if err != nil {
-				return 0, err
-			}
-			i -= size
-			i = encodeVarintGenerated(dAtA, i, uint64(size))
-		}
-		i--
-		dAtA[i] = 0x22
-	}
 	if m.Deadline != nil {
 		{
 			size, err := m.Deadline.MarshalToSizedBuffer(dAtA[:i])
@@ -11432,10 +11420,6 @@ func (m *ActorTask) Size() (n int) {
 		l = m.Deadline.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
-	if m.GracePeriod != nil {
-		l = m.GracePeriod.Size()
-		n += 1 + l + sovGenerated(uint64(l))
-	}
 	if len(m.TraceContext) > 0 {
 		for k, v := range m.TraceContext {
 			_ = k
@@ -15332,7 +15316,6 @@ func (this *ActorTask) String() string {
 		`ActorName:` + fmt.Sprintf("%v", this.ActorName) + `,`,
 		`IncludeScriptOutput:` + fmt.Sprintf("%v", this.IncludeScriptOutput) + `,`,
 		`Deadline:` + strings.Replace(fmt.Sprintf("%v", this.Deadline), "Time", "v1.Time", 1) + `,`,
-		`GracePeriod:` + strings.Replace(fmt.Sprintf("%v", this.GracePeriod), "Duration", "v1.Duration", 1) + `,`,
 		`TraceContext:` + mapStringForTraceContext + `,`,
 		`ProgressPatchTickDuration:` + strings.Replace(fmt.Sprintf("%v", this.ProgressPatchTickDuration), "Duration", "v1.Duration", 1) + `,`,
 		`ProgressFileTickDuration:` + strings.Replace(fmt.Sprintf("%v", this.ProgressFileTickDuration), "Duration", "v1.Duration", 1) + `,`,
@@ -18890,42 +18873,6 @@ func (m *ActorTask) Unmarshal(dAtA []byte) error {
 				m.Deadline = &v1.Time{}
 			}
 			if err := m.Deadline.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
-				return err
-			}
-			iNdEx = postIndex
-		case 4:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field GracePeriod", wireType)
-			}
-			var msglen int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowGenerated
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				msglen |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			if msglen < 0 {
-				return ErrInvalidLengthGenerated
-			}
-			postIndex := iNdEx + msglen
-			if postIndex < 0 {
-				return ErrInvalidLengthGenerated
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			if m.GracePeriod == nil {
-				m.GracePeriod = &v1.Duration{}
-			}
-			if err := m.GracePeriod.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
 			iNdEx = postIndex

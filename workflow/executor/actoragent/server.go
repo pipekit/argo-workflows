@@ -358,20 +358,15 @@ func (s *Server) handOut(ctx context.Context, nodeID string, at wfv1.ActorTask, 
 		Template:                  *tmpl.DeepCopy(),
 		IncludeScriptOutput:       at.IncludeScriptOutput,
 		Deadline:                  at.Deadline.DeepCopy(),
-		GracePeriod:               at.GracePeriod.DeepCopy(),
 		TraceContext:              at.TraceContext,
 		ProgressPatchTickDuration: at.ProgressPatchTickDuration.DeepCopy(),
 		ProgressFileTickDuration:  at.ProgressFileTickDuration.DeepCopy(),
-	}
-	grace := actor.DefaultGracePeriod
-	if task.GracePeriod != nil && task.GracePeriod.Duration > 0 {
-		grace = task.GracePeriod.Duration
 	}
 	var deadline time.Time
 	if task.Deadline != nil {
 		deadline = task.Deadline.Time
 	}
-	lifetime, uploadLifetime := s.signer.urlLifetime(deadline, grace), s.signer.urlLifetime(deadline, grace+uploadSlack)
+	lifetime, uploadLifetime := s.signer.urlLifetime(deadline, actor.DefaultGracePeriod), s.signer.urlLifetime(deadline, actor.DefaultGracePeriod+uploadSlack)
 	if prepareErr := s.signer.prepare(ctx, &task.Template, lifetime, uploadLifetime); prepareErr != nil {
 		failure := wfv1.NodeResult{Phase: wfv1.NodeError, Message: "cannot give the task its artifacts: " + prepareErr.Error()}
 		if err := s.store.patchResult(ctx, nodeID, result.UID, failure, true); err != nil && !errors.Is(err, errStale) {

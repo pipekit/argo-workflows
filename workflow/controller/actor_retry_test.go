@@ -238,10 +238,8 @@ func TestActorRetryPostponed(t *testing.T) {
 	require.True(t, throttler.Admit("default/other"))
 	throttler.Add(key, 0, time.Now())
 	require.Eventually(t, func() bool {
-		// The test's informer follows no writes.
-		require.NoError(t, h.controller.wfInformer.GetIndexer().Update(unstructuredWorkflow(t, h.stored())))
-		h.controller.wfQueue.Add(key)
-		return h.controller.processNextItem(h.ctx()) && h.stored().Status.Phase == wfv1.WorkflowPending
+		wf := h.processStored()
+		return wf != nil && wf.Status.Phase == wfv1.WorkflowPending
 	}, 10*time.Second, time.Millisecond, "postponed")
 
 	throttler.Remove("default/other")

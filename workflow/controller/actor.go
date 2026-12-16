@@ -120,7 +120,7 @@ func (s ActorSettings) withDefaults() ActorSettings {
 		s.crashPollInterval = 10 * time.Second
 	}
 	if s.gracePeriod <= 0 {
-		s.gracePeriod = 30 * time.Second
+		s.gracePeriod = actors.GracePeriod
 	}
 	if s.backstopSlack <= 0 {
 		s.backstopSlack = 30 * time.Second
@@ -1005,7 +1005,6 @@ func (woc *wfOperationCtx) offerActorTask(ctx context.Context, node *wfv1.NodeSt
 		Scope:               scope,
 		IncludeScriptOutput: includeScriptOutput,
 		Deadline:            node.ActorTask.Deadline,
-		GracePeriod:         &metav1.Duration{Duration: woc.actorSettings.gracePeriod},
 		TraceContext:        traceContext(ctx),
 	}
 	// As for a pod, progress is reported only when both ticks are set.

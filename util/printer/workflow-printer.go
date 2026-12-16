@@ -137,7 +137,7 @@ func countPendingRunningCompletedNodes(wf *wfv1.Workflow) (int, int, int) {
 	running := 0
 	completed := 0
 	for _, node := range wf.Status.Nodes {
-		if node.Type != wfv1.NodeTypePod && node.Type != wfv1.NodeTypeActor {
+		if !node.IsExecutorNode() {
 			continue
 		}
 		switch {

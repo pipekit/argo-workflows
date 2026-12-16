@@ -1510,12 +1510,12 @@ Link is a link to another app.
 
 ## ActorGC
 
-ActorGC says what happens to a workflow's keyed actors when it completes. An actor without a key is always deleted when its step finishes.
+ActorGC says what happens to a workflow's keyed actors when it completes, or is deleted before that. An actor without a key is always deleted when its step finishes.
 
 ### Fields
 | Field Name | Field Type | Description   |
 |:----------:|:----------:|---------------|
-|`strategy`|`string`|Strategy is OnWorkflowCompletion, the default, or Retain. With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes. With Retain, they are suspended and released, so they use storage only, and Argo stops tracking them; they are recorded as Released in status.actors. Nothing deletes a released actor, and no other workflow can reuse one.|
+|`strategy`|`string`|Strategy is OnWorkflowCompletion, the default, or Retain. With OnWorkflowCompletion, the keyed actors are deleted when the workflow completes. With Retain, they are suspended and left in the runtime, so they use storage only, and Argo stops tracking them; status.actors records them as Released. An actor that has crashed can't be suspended: it is left as it is, and stays recorded as Crashed. Nothing deletes the actors that are left, and no other workflow can reuse one.|
 
 ## Arguments
 
@@ -2378,7 +2378,7 @@ Template is a reusable and composable unit of execution in a workflow
 | Field Name | Field Type | Description   |
 |:----------:|:----------:|---------------|
 |`activeDeadlineSeconds`|[`IntOrString`](#intorstring)|Optional duration in seconds relative to the StartTime that the pod may be active on a node before the system actively tries to terminate the pod; value must be positive integer This field is only applicable to container and script templates.|
-|`actor`|[`ActorTemplate`](#actortemplate)|Actor runs a command in an Agent Substrate actor instead of a pod. Beta: it needs actors.substrate in the workflow controller configmap, and without it a workflow with an actor template is refused. See https://argo-workflows.readthedocs.io/en/latest/actor-template/|
+|`actor`|[`ActorTemplate`](#actortemplate)|Actor runs a command in an Agent Substrate actor instead of a pod. Beta: it needs actors.substrate in the workflow controller configmap, and without it the controller fails a workflow with an actor template. See https://argo-workflows.readthedocs.io/en/latest/actor-template/|
 |`affinity`|[`Affinity`](#affinity)|Affinity sets the pod's scheduling constraints Overrides the affinity set at the workflow level (if any)|
 |`annotations`|`Map< string , string >`|Annotations is a list of annotations to add to the template at runtime|
 |`archiveLocation`|[`ArtifactLocation`](#artifactlocation)|Location in which all files related to the step will be stored (logs, artifacts, etc...). Can be overridden by individual items in Outputs. If omitted, will use the default artifact repository location configured in the controller, appended with the <workflowname>/<nodename> in the key.|
@@ -2515,14 +2515,14 @@ ActorStatus records an actor the workflow is responsible for.
 | Field Name | Field Type | Description   |
 |:----------:|:----------:|---------------|
 |`checkpoint`|[`ActorCheckpoint`](#actorcheckpoint)|Checkpoint is set while a retried step holds a checkpoint of the actor.|
-|`image`|`string`|Image is the image the actor was created from, recorded when it is created. An actor's image never changes.|
+|`image`|`string`|Image is the image the actor was created from, or that of the actor it was forked from, recorded when it is created. An actor's image never changes.|
 |`key`|`string`|Key is the actor's key, empty for an actor without a key.|
-|`lastNodeID`|`string`|LastNodeID is the ID of the node that last used the actor.|
+|`lastNodeID`|`string`|LastNodeID is the ID of the node that uses the actor, or that last used it.|
 |`name`|`string`|Name is the actor's runtime name. Each re-creation gets a new name.|
 |`resources`|[`ActorResources`](#actorresources)|Resources are the actor's CPU and memory, recorded when it is created. resourcesDuration counts them for the steps run in the actor.|
 |`scope`|`string`|Scope is the runtime's isolation scope the actor runs in: an atespace on Agent Substrate.|
-|`state`|`string`|State is the actor's lifecycle state: Creating, Running, Suspended, Crashed, Deleted, or Released when actorGC Retain left the actor at the workflow's completion.|
-|`stepCount`|`integer`|StepCount is how many steps have run in the actor so far. It goes back to 0 when the step that created the actor has a retryStrategy and fails, because the actor is then deleted and its key reads as never created.|
+|`state`|`string`|State is the actor's lifecycle state: Creating, Running, Suspended, Crashed, Deleted, or Released when actorGC Retain left the actor suspended at the workflow's completion. Retain leaves a crashed actor too, whose state stays Crashed.|
+|`stepCount`|`integer`|StepCount is how many steps have been given to the actor so far, counting each attempt of a retried step. It goes back to 0 when the step that created the actor has a retryStrategy and fails, because the actor is then deleted and its key reads as never created.|
 
 ## ArtGCStatus
 
@@ -3276,7 +3276,7 @@ SemaphoreRef is a reference of Semaphore
 
 ## ActorTemplate
 
-ActorTemplate runs a command in an Agent Substrate actor instead of a pod. An actor keeps its memory, files and processes from one step to the next. Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise a workflow with one is refused. Beta: may change in incompatible ways in future minor releases. See https://argo-workflows.readthedocs.io/en/latest/actor-template/
+ActorTemplate runs a command in an Agent Substrate actor instead of a pod. An actor keeps its memory, files and processes from one step to the next. Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise the controller fails a workflow with one, which lint and the Argo Server may have accepted. Beta: may change in incompatible ways in future minor releases. See https://argo-workflows.readthedocs.io/en/latest/actor-template/
 
 <details markdown>
 <summary>Examples with this field (click to open)</summary>
@@ -3298,10 +3298,10 @@ ActorTemplate runs a command in an Agent Substrate actor instead of a pod. An ac
 |`args`|`Array< string >`|Args are the command's arguments, as for a container.|
 |`command`|`Array< string >`|Command is the command to run. Nothing looks up an image's entrypoint.|
 |`env`|`Array<`[`EnvVar`](#envvar)`>`|Env are the environment variables of the command. Only literal values are allowed.|
-|`forkFrom`|`string`|ForkFrom starts this step's actor as a copy of the actor of that key. With Key, the copy becomes that key's actor, or that key's actor is reused if it exists. Without Key, the copy is a one-off actor.|
-|`image`|`string`|Image is the image the actor is created from. It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.|
-|`key`|`string`|Key names the workflow's actor this step runs in. Each workflow has its own keys. With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does. Without them, the step reuses the actor, and fails if no step has created it. Without Key, the step runs in a one-off actor, deleted when the step finishes.|
-|`resources`|[`ResourceRequirements`](#resourcerequirements)|Resources are the actor's CPU and memory, used when the actor is created from Image. The whole size is reserved for the actor for as long as it runs, whether or not the step uses it. Only cpu and memory are allowed.|
+|`forkFrom`|`string`|ForkFrom starts this step's actor as a copy of the actor of that key. With Key, the copy becomes that key's actor, or that key's actor is reused if it exists. Without Key, the copy is a one-off actor. The step fails if no step has created the actor to copy.|
+|`image`|`string`|Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`. If the step reuses an existing actor, it must be the image that actor was created from. It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom.|
+|`key`|`string`|Key names the workflow's actor this step runs in. Each workflow has its own keys. With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does. Without them, the step reuses the actor, and fails if no step has created it. An actor that a step has run in is not created again if it goes missing: the step then fails. Without Key, the step runs in a one-off actor, deleted when the step finishes.|
+|`resources`|[`ResourceRequirements`](#resourcerequirements)|Resources are the CPU and memory of the actor created from Image, and can only be set with it. For each, the limit is used, or the request if there is no limit. The whole size is reserved for the actor for as long as it runs, whether or not the step uses it. Only cpu and memory are allowed.|
 |`source`|`string`|Source is a script, saved to a file whose path is the command's last argument, as for a script template.|
 |`workingDir`|`string`|WorkingDir is the command's working directory, as for a container.|
 
@@ -4244,7 +4244,7 @@ ActorCheckpoint records the checkpoint a retried step restarts from.
 | Field Name | Field Type | Description   |
 |:----------:|:----------:|---------------|
 |`generation`|`integer`|Generation is the runtime's generation of the actor snapshot that is the checkpoint, which a failed attempt's actor is reverted to. It is 0 when the actor had run no step before the first attempt: a failed attempt's actor is then deleted and created again.|
-|`nodeID`|`string`|NodeID is the ID of the node the checkpoint was taken for.|
+|`nodeID`|`string`|NodeID is the ID of the retried step's Retry node, whose attempts the checkpoint is for.|
 
 ## ActorResources
 

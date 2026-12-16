@@ -358,9 +358,9 @@ func (we *WorkflowExecutor) runActorMain(ctx context.Context) error {
 	if dir != "" {
 		// As a container runtime does. It belongs to the user the command
 		// runs as, which is the executor's.
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if mkdirErr := os.MkdirAll(dir, 0o755); mkdirErr != nil {
 			we.actorTask.noMainOutputs = true
-			return fmt.Errorf("failed to create the working directory %s: %w", dir, err)
+			return fmt.Errorf("failed to create the working directory %s: %w", dir, mkdirErr)
 		}
 	}
 	stopWatch := func() {}
@@ -464,11 +464,11 @@ func (we *WorkflowExecutor) watchActorTask(ctx context.Context, pid int) (stop f
 			return
 		}
 		we.sink.Fail(ctx, reason)
-		logger.WithError(reason).WithField("gracePeriod", we.taskGracePeriod).Info(ctx, "Stopping the task: SIGTERM, then SIGKILL after its grace period")
+		logger.WithError(reason).WithField("gracePeriod", we.terminationGracePeriod).Info(ctx, "Stopping the task: SIGTERM, then SIGKILL after its grace period")
 		if err := osspecific.Kill(pid, syscall.SIGTERM); err != nil {
 			logger.WithError(err).Warn(ctx, "Failed to send SIGTERM to the task")
 		}
-		grace := time.NewTimer(we.taskGracePeriod)
+		grace := time.NewTimer(we.terminationGracePeriod)
 		defer grace.Stop()
 		select {
 		case <-ctx.Done():

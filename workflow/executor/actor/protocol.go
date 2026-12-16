@@ -37,10 +37,9 @@ const (
 // the API server takes, so no result that could be stored is refused.
 const MaxBodyBytes = 4 << 20
 
-// DefaultGracePeriod is the grace period of a task that has none of its
-// own, a pod's default terminationGracePeriodSeconds. argo-agent signs the
-// task's artifact URLs for as long as the executor gives it.
-const DefaultGracePeriod = 30 * time.Second
+// DefaultGracePeriod is the executor's grace period. argo-agent signs a
+// task's artifact URLs for that long after its deadline.
+const DefaultGracePeriod = actors.GracePeriod
 
 // Endpoints argo-agent serves, relative to its base URL. {nodeID} is the
 // task's node ID, path-escaped.
@@ -98,9 +97,6 @@ type Task struct {
 	// Deadline is when the task is stopped: the controller's one absolute
 	// deadline, which already includes the template's activeDeadlineSeconds.
 	Deadline *metav1.Time `json:"deadline,omitempty"`
-	// GracePeriod is how long the task's processes get between SIGTERM and
-	// SIGKILL when it is stopped. Unset or zero means DefaultGracePeriod.
-	GracePeriod *metav1.Duration `json:"gracePeriod,omitempty"`
 	// TraceContext is the W3C trace context the task's spans continue.
 	TraceContext map[string]string `json:"traceContext,omitempty"`
 	// ProgressPatchTickDuration is how often the task's progress is

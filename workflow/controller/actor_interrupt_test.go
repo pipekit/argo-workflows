@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	k8stesting "k8s.io/client-go/testing"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
@@ -82,7 +83,7 @@ spec:
 status:
   phase: Running
   startedAt: "`+time.Now().UTC().Format(time.RFC3339)+`"
-`, func(_ *fake.Runtime, s *ActorSettings) { s.gracePeriod = 45 * time.Second })
+`)
 	node := h.dispatch("actors")
 	require.NotNil(t, node.ActorTask, node.Message)
 	require.NotNil(t, node.ActorTask.Deadline)
@@ -90,8 +91,62 @@ status:
 	task := h.taskSet().Spec.ActorDispatch[node.ID]
 	require.NotNil(t, task.Deadline)
 	assert.Equal(t, node.ActorTask.Deadline.Unix(), task.Deadline.Unix())
-	require.NotNil(t, task.GracePeriod)
-	assert.Equal(t, 45*time.Second, task.GracePeriod.Duration)
+}
+
+// A task's deadline is the earliest of those that apply to it.
+func TestActorTaskDeadline(t *testing.T) {
+	now := time.Now()
+	in := func(minutes int) *time.Time {
+		at := now.Add(time.Duration(minutes) * time.Minute)
+		return &at
+	}
+	// The node has been waiting for a minute, which its timeout counts.
+	node := &wfv1.NodeStatus{Phase: wfv1.NodePending, StartedAt: metav1.NewTime(now.Add(-time.Minute))}
+	for name, tc := range map[string]struct {
+		workflow              *time.Time
+		maxDuration           time.Time
+		timeout               string
+		activeDeadlineSeconds int
+		exit                  bool
+		want                  *time.Time
+	}{
+		"none":                  {},
+		"workflow":              {workflow: in(10), maxDuration: *in(20), timeout: "31m", activeDeadlineSeconds: 2400, want: in(10)},
+		"maxDuration":           {workflow: in(20), maxDuration: *in(10), timeout: "31m", activeDeadlineSeconds: 2400, want: in(10)},
+		"timeout":               {workflow: in(20), maxDuration: *in(30), timeout: "11m", activeDeadlineSeconds: 2400, want: in(10)},
+		"activeDeadlineSeconds": {workflow: in(20), maxDuration: *in(30), timeout: "41m", activeDeadlineSeconds: 600, want: in(10)},
+		"exit handler":          {workflow: in(10), timeout: "31m", exit: true, want: in(30)},
+		"exit handler, none":    {workflow: in(10), exit: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmpl := &wfv1.Template{Timeout: tc.timeout}
+			if tc.activeDeadlineSeconds > 0 {
+				tmpl.ActiveDeadlineSeconds = new(intstr.FromInt(tc.activeDeadlineSeconds))
+			}
+			got := actorTaskDeadline(tc.workflow, tmpl, node, &executeTemplateOpts{executionDeadline: tc.maxDuration, onExitTemplate: tc.exit}, now)
+			if tc.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.WithinDuration(t, *tc.want, got.Time, time.Second)
+		})
+	}
+}
+
+// argo-agent outlives the operation that completes the workflow until the
+// workflow's actors are cleaned up.
+func TestActorAgentKeptUntilCleanup(t *testing.T) {
+	h := newActorHarness(t, keyedSteps)
+	h.runStep("create")
+	h.endLastStep("join")
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
+	require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
+	assert.True(t, h.agentPodKept(), "kept while the actors finalizer is there")
+	h.reconcile()
+	h.reconcile()
+	require.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+	assert.False(t, h.agentPodKept())
 }
 
 // On stop, an actor step whose task is out fails at once, as a pod step

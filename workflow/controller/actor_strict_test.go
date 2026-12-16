@@ -182,10 +182,11 @@ spec:
 	var stored *wfv1.Workflow
 	require.Eventually(t, func() bool {
 		// The queue also has the workflow admitted first, which isn't stored.
-		require.True(t, controller.processNextItem(ctx))
+		if !controller.processNextItem(ctx) {
+			return false
+		}
 		stored, err = controller.wfclientset.ArgoprojV1alpha1().Workflows(wf.Namespace).Get(ctx, wf.Name, metav1.GetOptions{})
-		require.NoError(t, err)
-		return stored.Status.Phase != wfv1.WorkflowUnknown
+		return err == nil && stored.Status.Phase != wfv1.WorkflowUnknown
 	}, 10*time.Second, 10*time.Millisecond)
 	assert.Equal(t, wfv1.WorkflowFailed, stored.Status.Phase, stored.Status.Message)
 	assert.Contains(t, stored.Status.Message, `unknown field "order"`)

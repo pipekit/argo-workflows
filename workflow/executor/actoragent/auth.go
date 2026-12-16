@@ -83,14 +83,12 @@ func newJWTAuthenticator(issuerURL, trustBundle, audience string) (*jwtAuthentic
 	case audience == "":
 		return nil, errors.New("the actor token audience is required")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if trustBundle != "" {
-		tlsConfig, err := tlsutil.GetClientTLSConfig("", "", trustBundle, false)
-		if err != nil {
-			return nil, fmt.Errorf("the actor token issuer's trust bundle: %w", err)
-		}
-		transport.TLSClientConfig = tlsConfig
+	tlsConfig, err := tlsutil.GetClientTLSConfig("", "", trustBundle, false)
+	if err != nil {
+		return nil, fmt.Errorf("the actor token issuer's trust bundle: %w", err)
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
 	return &jwtAuthenticator{
 		issuerURL: issuerURL,
 		audience:  audience,
