@@ -410,3 +410,26 @@ func TestActorCleanupRemovesNoArtifactGCFinalizer(t *testing.T) {
 		assert.NotContains(t, e.Msg, "removing artifact GC finalizer")
 	}
 }
+
+// A completed workflow that still waits for its actors does not get the
+// artifact GC finalizer again once someone removed it, as they do when
+// artifact GC is stuck. The finalizer is added before the workflow completes
+// and kept after, so artifacts deleted with the workflow still are.
+func TestActorCleanupDoesNotRestoreArtifactGCFinalizer(t *testing.T) {
+	h := newArtifactRepoHarness(t, strings.Replace(unstarted(outputSteps), "spec:\n", "spec:\n  artifactGC: {strategy: OnWorkflowDeletion}\n", 1), testS3Repository)
+	build := h.dispatch("build")
+	require.NotNil(t, build.ActorTask, build.Message)
+	h.writeResult(build.ID, true, wfv1.NodeResult{Phase: wfv1.NodeSucceeded, Outputs: lateOutputs()})
+	h.runCalls()
+	h.reconcileOnce()
+	wf := h.stored()
+	require.Equal(t, wfv1.WorkflowSucceeded, wf.Status.Phase, wf.Status.Message)
+	require.Contains(t, wf.Finalizers, common.FinalizerActors)
+	require.Contains(t, wf.Finalizers, common.FinalizerArtifactGC, "the artifacts wait for the workflow's deletion")
+
+	h.updateStored(func(wf *wfv1.Workflow) { wf.Finalizers = []string{common.FinalizerActors} })
+	h.reconcileOnce()
+	assert.Equal(t, []string{common.FinalizerActors}, h.stored().Finalizers)
+	h.reconcile()
+	assert.Empty(t, h.stored().Finalizers, "nothing holds the workflow once its actors are deleted")
+}

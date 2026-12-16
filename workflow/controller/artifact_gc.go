@@ -46,6 +46,11 @@ func (woc *wfOperationCtx) addArtifactGCFinalizer(ctx context.Context) {
 		if woc.wf.Status.ArtifactGCStatus.NotSpecified {
 			return // we already verified it's not required for this workflow
 		}
+		if woc.wf.Labels[common.LabelKeyCompleted] == "true" {
+			// It got the finalizer before it completed, so the finalizer has been removed since. It is
+			// only reconciled for another one, such as the actors finalizer.
+			return
+		}
 		if woc.HasArtifactGC() {
 			woc.log.Info(ctx, "adding artifact GC finalizer")
 			finalizers := append(woc.wf.GetFinalizers(), common.FinalizerArtifactGC)
