@@ -402,12 +402,17 @@ func TestActorStopReportsThroughAgent(t *testing.T) {
 		result.UID = types.UID("uid-" + result.Name)
 		return false, nil, nil
 	})
-	cached := func(nodeID string, ok func(r *wfv1.WorkflowTaskResult) bool) {
+	cached := func(nodeID string, ok func(r *wfv1.WorkflowTaskResult) bool) (result *wfv1.WorkflowTaskResult) {
 		t.Helper()
 		require.Eventually(t, func() bool {
 			obj, exists, err := h.controller.taskResultInformer.GetStore().GetByKey("default/" + nodeID)
-			return err == nil && exists && ok(obj.(*wfv1.WorkflowTaskResult))
+			if err != nil || !exists {
+				return false
+			}
+			result = obj.(*wfv1.WorkflowTaskResult)
+			return ok(result)
 		}, 10*time.Second, time.Millisecond)
+		return result
 	}
 	build := h.dispatch("build")
 	require.NotNil(t, build.ActorTask, build.Message)
@@ -419,7 +424,7 @@ func TestActorStopReportsThroughAgent(t *testing.T) {
 	var task actor.Task
 	require.NoError(t, json.Unmarshal(body, &task))
 	require.Equal(t, build.ID, task.NodeID)
-	cached(build.ID, func(*wfv1.WorkflowTaskResult) bool { return true })
+	handedOut := cached(build.ID, func(*wfv1.WorkflowTaskResult) bool { return true })
 	h.reconcile()
 	require.Equal(t, wfv1.NodeRunning, h.node("build").Phase)
 
@@ -437,7 +442,15 @@ func TestActorStopReportsThroughAgent(t *testing.T) {
 	outputs.Artifacts = wfv1.Artifacts{task.Template.Outputs.Artifacts[0], {Name: "main-logs"}}
 	status, body = request(http.MethodPut, path(actor.ResultPath), name, actor.ResultRequest{Result: wfv1.NodeResult{Phase: wfv1.NodeFailed, Message: "the task was interrupted", Outputs: outputs}})
 	require.Equal(t, http.StatusNoContent, status, "%s", body)
-	cached(build.ID, outputsFinalized)
+	final := cached(build.ID, outputsFinalized)
+
+	// The final result uses the completion delay, also when the workflow's
+	// nodes are not in its informer's copy, as when they are compressed.
+	large := h.stored()
+	large.Status.Nodes, large.Status.CompressedNodes = nil, "compressed"
+	require.NoError(t, h.controller.wfInformer.GetIndexer().Update(unstructuredWorkflow(t, large)))
+	assert.True(t, h.controller.nodeCompletedByTaskResultUpdate(handedOut, final))
+	assert.False(t, h.controller.nodeCompletedByTaskResultUpdate(final, final), "already final")
 
 	h.reconcile()
 	assert.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)

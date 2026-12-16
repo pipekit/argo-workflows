@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -9,8 +10,13 @@ import (
 	apiv1 "k8s.io/api/core/v1"
 	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	fakewfclientset "github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned/fake"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
@@ -382,4 +388,105 @@ func TestActorGraceForHandOutNotRecorded(t *testing.T) {
 	assert.Positive(t, h.woc.actorGraceLeft(create), "handed out, as the result shows")
 	h.complete(create.ID, wfv1.NodeFailed, "interrupted")
 	assert.Zero(t, h.woc.actorGraceLeft(create), "stopped")
+}
+
+// unstarted is the manifest of a workflow from actorWorkflow as it is
+// submitted: without a status, so its first reconcile validates it.
+func unstarted(manifest string) string {
+	spec, _, _ := strings.Cut(manifest, "status:\n")
+	return spec
+}
+
+// uncacheResult takes the node's task result out of the informer's cache, as
+// if the informer had not delivered it yet. It never does: it has no resync.
+func (h *actorHarness) uncacheResult(nodeID string) {
+	h.t.Helper()
+	require.NoError(h.t, h.controller.taskResultInformer.GetStore().Delete(&wfv1.WorkflowTaskResult{ObjectMeta: metav1.ObjectMeta{Name: nodeID, Namespace: h.wf.Namespace}}))
+}
+
+// A step stopped just after argo-agent handed its task out, before the
+// informer delivered the task's result, waits for the task's final result as
+// any other: its actor is not touched while its command still runs.
+func TestActorStopBeforeResultIsCached(t *testing.T) {
+	h := newActorHarness(t, unstarted(keyedSteps))
+	create := h.dispatch("create")
+	require.NotNil(t, create.ActorTask, create.Message)
+	h.handOut(create.ID)
+	h.uncacheResult(create.ID)
+	h.shutdown(wfv1.ShutdownStrategyStop)
+	h.reconcile()
+	h.reconcile()
+
+	create = h.node("create")
+	assert.Equal(t, wfv1.NodeFailed, create.Phase)
+	assert.Equal(t, types.UID("result-"+create.ID), create.ActorTask.TaskResultUID, "the task is out")
+	assert.False(t, create.Fulfilled(), "it waits for the task's final result")
+	assert.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
+	status, err := h.rt.Status(h.ctx(), h.ref(create.ActorTask.ActorName))
+	require.NoError(t, err)
+	assert.Equal(t, actors.StateRunning, status.State, "the actor is not suspended while its command runs")
+}
+
+// When it cannot be read whether an interrupted step's task is out, the step
+// waits as if it were, for the grace period at most.
+func TestActorStopResultUnreadable(t *testing.T) {
+	failGets := func(h *actorHarness) *int {
+		gets := new(int)
+		h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("get", "workflowtaskresults", func(k8stesting.Action) (bool, runtime.Object, error) {
+			*gets++
+			return true, nil, apierr.NewServerTimeout(schema.GroupResource{}, "get", 1)
+		})
+		return gets
+	}
+	t.Run("Waits", func(t *testing.T) {
+		h := newActorHarness(t, unstarted(keyedSteps))
+		h.dispatch("create")
+		failGets(h)
+		h.shutdown(wfv1.ShutdownStrategyStop)
+		h.reconcile()
+		h.reconcile()
+		create := h.node("create")
+		assert.Equal(t, wfv1.NodeFailed, create.Phase)
+		assert.False(t, create.Fulfilled(), "its task may be out")
+		assert.False(t, h.offered(create.ID), "interrupted")
+		assert.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
+		status, err := h.rt.Status(h.ctx(), h.ref(create.ActorTask.ActorName))
+		require.NoError(t, err)
+		assert.Equal(t, actors.StateRunning, status.State)
+
+		// The informer catches up.
+		require.NoError(t, h.controller.taskResultInformer.GetStore().Add(&wfv1.WorkflowTaskResult{
+			ObjectMeta: metav1.ObjectMeta{Name: create.ID, Namespace: h.wf.Namespace, UID: "r", Labels: map[string]string{
+				common.LabelKeyWorkflow: h.wf.Name, common.LabelKeyReportOutputsCompleted: "true",
+			}},
+			NodeResult: wfv1.NodeResult{Phase: wfv1.NodeFailed, Outputs: &wfv1.Outputs{ExitCode: new("143")}},
+		}))
+		h.reconcile()
+		create = h.node("create")
+		assert.True(t, create.Fulfilled())
+		assert.Equal(t, &wfv1.Outputs{ExitCode: new("143")}, create.Outputs)
+		assert.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
+	})
+	t.Run("GraceOver", func(t *testing.T) {
+		h := newActorHarness(t, unstarted(keyedSteps), noGrace)
+		h.dispatch("create")
+		failGets(h)
+		h.shutdown(wfv1.ShutdownStrategyStop)
+		for range 3 {
+			h.reconcile()
+		}
+		assert.True(t, h.node("create").Fulfilled())
+		assert.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
+	})
+	t.Run("NotReadWhenKnown", func(t *testing.T) {
+		h := newActorHarness(t, unstarted(keyedSteps))
+		create := h.dispatch("create")
+		h.handOut(create.ID)
+		h.reconcile()
+		gets := failGets(h)
+		h.shutdown(wfv1.ShutdownStrategyStop)
+		h.reconcile()
+		assert.Equal(t, wfv1.NodeFailed, h.node("create").Phase)
+		assert.Zero(t, *gets, "the API server is asked only when neither the node nor the cache says the task is out")
+	})
 }

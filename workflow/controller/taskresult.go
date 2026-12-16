@@ -7,12 +7,12 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 
 	"k8s.io/apimachinery/pkg/selection"
 
+	"github.com/argoproj/argo-workflows/v4/pkg/apis/workflow"
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	wfextvv1alpha1 "github.com/argoproj/argo-workflows/v4/pkg/client/informers/externalversions/workflow/v1alpha1"
 	envutil "github.com/argoproj/argo-workflows/v4/util/env"
@@ -119,7 +119,7 @@ func (wfc *WorkflowController) nodeCompletedByTaskResultUpdate(old, result *wfv1
 	if !justFinalized {
 		return false
 	}
-	return wfc.nodePodFinished(result) || wfc.isActorNode(result)
+	return wfc.nodePodFinished(result) || isActorResult(result)
 }
 
 // nodePodFinished reports whether the pod of the result's node has finished.
@@ -140,25 +140,18 @@ func (wfc *WorkflowController) nodePodFinished(result *wfv1.WorkflowTaskResult) 
 	return false
 }
 
-// isActorNode reports whether the result's node is an Actor node in the
-// workflow informer's copy of its workflow. It returns false when that is not
-// known, for example when the node status is offloaded, so the result falls
-// back to the normal delay.
-func (wfc *WorkflowController) isActorNode(result *wfv1.WorkflowTaskResult) bool {
-	workflowName := result.Labels[common.LabelKeyWorkflow]
-	if wfc.wfInformer == nil || workflowName == "" {
-		return false
-	}
-	obj, exists, err := wfc.wfInformer.GetIndexer().GetByKey(result.Namespace + "/" + workflowName)
-	if err != nil || !exists {
-		return false
-	}
-	un, ok := obj.(*unstructured.Unstructured)
-	if !ok {
-		return false
-	}
-	nodeType, _, _ := unstructured.NestedString(un.Object, "status", "nodes", result.Name, "type")
-	return nodeType == string(wfv1.NodeTypeActor)
+// annotationActorTask is on every task result argo-agent creates for an actor
+// step: its record of who the task was handed to (annotationHandedOut in
+// workflow/executor/actoragent). It tells such a result from a pod's without
+// the workflow's nodes, which the informer's copy lacks when they are
+// compressed or offloaded. A result an older argo-agent created may lack it,
+// and gets the normal delay.
+const annotationActorTask = workflow.WorkflowFullName + "/actor-task"
+
+// isActorResult reports whether the result is an actor step's.
+func isActorResult(result *wfv1.WorkflowTaskResult) bool {
+	_, ok := result.Annotations[annotationActorTask]
+	return ok
 }
 
 // podFinished reports whether a pod reached Succeeded or Failed. A pod deleted

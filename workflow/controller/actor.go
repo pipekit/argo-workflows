@@ -1353,12 +1353,15 @@ func (woc *wfOperationCtx) actorSettling(rec *wfv1.ActorStatus, node *wfv1.NodeS
 // the grace period plus backstopSlack from when the node ended, if its task
 // was handed out. It is 0 otherwise. A task whose result is cached was handed
 // out though the node doesn't say so: an ended node records no result.
+// A node that waits for a result though neither says so is one whose task may
+// be out (interruptActorNode).
 func (woc *wfOperationCtx) actorGraceLeft(node *wfv1.NodeStatus) time.Duration {
 	if node.ActorTask == nil || node.FinishedAt.IsZero() {
 		return 0
 	}
 	result := woc.cachedActorResult(node)
-	if result == nil && !actorTaskHandedOut(node) {
+	waiting := node.TaskResultSynced != nil && !*node.TaskResultSynced
+	if result == nil && !actorTaskHandedOut(node) && !waiting {
 		return 0
 	}
 	if result != nil && outputsFinalized(result) && result.Phase.Fulfilled(nil) {

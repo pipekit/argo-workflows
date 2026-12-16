@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
@@ -57,7 +58,20 @@ func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.No
 	if node.Phase.Completed() {
 		return
 	}
-	if result := woc.cachedActorResult(node); result != nil {
+	result, inDoubt := woc.cachedActorResult(node), false
+	if result == nil && node.ActorTask != nil && !actorTaskHandedOut(node) {
+		// The informer may lag behind argo-agent, which may have just handed
+		// the task out: its actor must then not be settled while it runs.
+		live, err := woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace).Get(ctx, node.ID, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			result = live
+		case !apierr.IsNotFound(err):
+			inDoubt = true
+			woc.log.WithField("nodeID", node.ID).WithError(err).Warn(ctx, "Failed to read whether an interrupted actor step's task is out; waiting for its result as if it were")
+		}
+	}
+	if result != nil {
 		// It may have come after this operation read the results: the step
 		// may have been handed out, or have ended, first.
 		woc.reconcileActorResult(ctx, result)
@@ -67,8 +81,11 @@ func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.No
 		}
 		node = current
 	}
-	if actorTaskHandedOut(node) {
+	if inDoubt || actorTaskHandedOut(node) {
 		interrupted := node.DeepCopy()
+		// A task that is out runs; markNodePhase lets only a Running node
+		// wait for a result.
+		interrupted.Phase = wfv1.NodeRunning
 		interrupted.TaskResultSynced = new(false)
 		interrupted.FinishedAt = metav1.Now()
 		woc.wf.Status.Nodes.Set(ctx, node.ID, *interrupted)

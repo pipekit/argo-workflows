@@ -10,7 +10,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -22,7 +21,6 @@ import (
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/controller/indexes"
 	"github.com/argoproj/argo-workflows/v4/workflow/controller/pod"
-	wfutil "github.com/argoproj/argo-workflows/v4/workflow/util"
 )
 
 const (
@@ -213,7 +211,7 @@ func TestEnqueueWfFromPodLabelRejectsUnrelatedPods(t *testing.T) {
 // TestTaskResultCompletionDelay drives the handlers the TaskResult informer
 // registers, so it also checks they pass the old and new results in order. A
 // TaskResult getting its final outputs takes the completion delay only when its pod,
-// found by node ID, has already finished.
+// found by node ID, has already finished, or when it is an actor step's.
 func TestTaskResultCompletionDelay(t *testing.T) {
 	for _, tt := range []struct {
 		name            string
@@ -224,7 +222,7 @@ func TestTaskResultCompletionDelay(t *testing.T) {
 		podPhase        *apiv1.PodPhase // nil means no pod in the informer
 		noPodController bool
 		noNodeIDIndex   bool
-		nodeType        wfv1.NodeType // the node's type in the informer's workflow; empty means no workflow
+		actor           bool // argo-agent created the result, for an actor step
 		completion      bool
 	}{
 		{name: "pod succeeded", oldLabel: "false", newLabel: "true", podPhase: new(apiv1.PodSucceeded), completion: true},
@@ -240,14 +238,13 @@ func TestTaskResultCompletionDelay(t *testing.T) {
 		{name: "reverted to incomplete", oldLabel: "true", newLabel: "false", podPhase: new(apiv1.PodSucceeded)},
 		{name: "add, complete", add: true, newLabel: "true", podPhase: new(apiv1.PodSucceeded)},
 		{name: "disabled", disabled: true, oldLabel: "false", newLabel: "true", podPhase: new(apiv1.PodSucceeded)},
-		{name: "actor node, no pod", oldLabel: "false", newLabel: "true", nodeType: wfv1.NodeTypeActor, completion: true},
-		{name: "actor node, no pod controller", oldLabel: "false", newLabel: "true", nodeType: wfv1.NodeTypeActor, noPodController: true, completion: true},
-		{name: "actor node, label added as true", oldLabel: "", newLabel: "true", nodeType: wfv1.NodeTypeActor, completion: true},
-		{name: "actor node, not complete", oldLabel: "false", newLabel: "false", nodeType: wfv1.NodeTypeActor},
-		{name: "actor node, already complete", oldLabel: "true", newLabel: "true", nodeType: wfv1.NodeTypeActor},
-		{name: "actor node, add", add: true, newLabel: "true", nodeType: wfv1.NodeTypeActor},
-		{name: "actor node, disabled", disabled: true, oldLabel: "false", newLabel: "true", nodeType: wfv1.NodeTypeActor},
-		{name: "pod node in workflow, pod missing", oldLabel: "false", newLabel: "true", nodeType: wfv1.NodeTypePod},
+		{name: "actor node, no pod", oldLabel: "false", newLabel: "true", actor: true, completion: true},
+		{name: "actor node, no pod controller", oldLabel: "false", newLabel: "true", actor: true, noPodController: true, completion: true},
+		{name: "actor node, label added as true", oldLabel: "", newLabel: "true", actor: true, completion: true},
+		{name: "actor node, not complete", oldLabel: "false", newLabel: "false", actor: true},
+		{name: "actor node, already complete", oldLabel: "true", newLabel: "true", actor: true},
+		{name: "actor node, add", add: true, newLabel: "true", actor: true},
+		{name: "actor node, disabled", disabled: true, oldLabel: "false", newLabel: "true", actor: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -262,17 +259,21 @@ func TestTaskResultCompletionDelay(t *testing.T) {
 				if tt.noPodController {
 					controller.PodController = nil
 				}
-				if tt.nodeType != "" {
-					addCompletionWorkflow(t, controller, tt.nodeType)
-				}
 				if tt.noNodeIDIndex {
 					controller.PodController = pod.TestingNewController(cache.NewSharedIndexInformer(&cache.ListWatch{}, &apiv1.Pod{}, 0, cache.Indexers{}))
 				}
 				handlers := controller.taskResultEventHandlers(logging.TestContext(t.Context()))
+				result := func(label string) *wfv1.WorkflowTaskResult {
+					r := podCompletionTaskResult(label)
+					if tt.actor {
+						r.Annotations = map[string]string{annotationActorTask: "{}"}
+					}
+					return r
+				}
 				if tt.add {
-					handlers.OnAdd(podCompletionTaskResult(tt.newLabel), false)
+					handlers.OnAdd(result(tt.newLabel), false)
 				} else {
-					handlers.OnUpdate(podCompletionTaskResult(tt.oldLabel), podCompletionTaskResult(tt.newLabel))
+					handlers.OnUpdate(result(tt.oldLabel), result(tt.newLabel))
 				}
 				want := podRoutineDelay
 				if tt.completion {
@@ -282,20 +283,4 @@ func TestTaskResultCompletionDelay(t *testing.T) {
 			})
 		})
 	}
-}
-
-// addCompletionWorkflow puts the workflow of podCompletionNodeID in the
-// controller's workflow informer, with the node of type nodeType.
-func addCompletionWorkflow(t *testing.T, controller *WorkflowController, nodeType wfv1.NodeType) {
-	t.Helper()
-	controller.wfInformer = cache.NewSharedIndexInformer(&cache.ListWatch{}, &unstructured.Unstructured{}, 0, cache.Indexers{})
-	wf := &wfv1.Workflow{
-		ObjectMeta: metav1.ObjectMeta{Name: "workflow", Namespace: "default", UID: "uid"},
-		Status: wfv1.WorkflowStatus{Nodes: wfv1.Nodes{
-			podCompletionNodeID: {ID: podCompletionNodeID, Type: nodeType, Phase: wfv1.NodeRunning},
-		}},
-	}
-	un, err := wfutil.ToUnstructured(wf)
-	require.NoError(t, err)
-	require.NoError(t, controller.wfInformer.GetIndexer().Add(un))
 }
