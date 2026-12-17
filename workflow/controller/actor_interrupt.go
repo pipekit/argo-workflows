@@ -38,8 +38,8 @@ import (
 // gone, so nothing reports; or when the backstop, the grace period plus
 // backstopSlack, passes (actorGraceLeft). It is counted from the node's
 // FinishedAt, so a controller restart doesn't change it. A task not handed
-// out, and now never to be (claimActorTask), has nothing to stop or report, so
-// its node is fulfilled at once.
+// out, and now never to be (withdrawActorTask), has nothing to stop or report,
+// so its node is fulfilled at once.
 //
 // The actor stays busy as long, and only then is it settled as any ended
 // step's actor is, reverted to its checkpoint or suspended as the step left
@@ -55,35 +55,32 @@ func actorTaskHandedOut(node *wfv1.NodeStatus) bool {
 	return node.Type == wfv1.NodeTypeActor && node.ActorTask != nil && node.ActorTask.TaskResultUID != ""
 }
 
-// claimActorTask makes certain whether argo-agent has handed out the offered
-// task of the unended actor node, about to end with phase and message. Like
-// argo-agent, it claims the task by creating its result, so exactly one of
-// them has it: a task claimed here, with a complete result, is never handed
-// out, however late argo-agent learns that it left the task set. If the next
-// write of the workflow fails, the result ends the node the same way. It
-// returns the task's result if argo-agent's came first, and whether neither
-// could be made certain, so the task may be out.
-func (woc *wfOperationCtx) claimActorTask(ctx context.Context, node *wfv1.NodeStatus, phase wfv1.NodePhase, message string) (*wfv1.WorkflowTaskResult, bool) {
+// withdrawActorTask takes the offered task of the unended actor node, about to
+// end, out of the task set, and makes certain whether argo-agent has handed it
+// out. It removes the task first and then looks for the task's result, while
+// argo-agent creates the result first and then looks for the task, and hands
+// it out only if it is still there. So whichever comes first, a task with no
+// result here is never handed out, however late argo-agent learns that it left
+// the task set. It returns the task's result, if it has one, and whether that
+// could not be made certain, so the task may be out.
+func (woc *wfOperationCtx) withdrawActorTask(ctx context.Context, node *wfv1.NodeStatus) (*wfv1.WorkflowTaskResult, bool) {
 	if result := woc.cachedActorResult(node); result != nil || node.ActorTask == nil || actorTaskHandedOut(node) {
 		return result, false
 	}
-	results := woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace)
-	claim := common.NewTaskResult(woc.wf.Namespace, node.ID, woc.wf.Name, woc.wf.UID, woc.controller.Config.InstanceID)
-	claim.Labels[common.LabelKeyReportOutputsCompleted] = "true"
-	claim.Phase, claim.Message = phase, message
-	_, err := results.Create(ctx, claim, metav1.CreateOptions{})
-	if apierr.IsAlreadyExists(err) {
-		var live *wfv1.WorkflowTaskResult
-		if live, err = results.Get(ctx, node.ID, metav1.GetOptions{}); err == nil {
-			return live, false
+	gone := map[string]any{node.ID: nil}
+	err := woc.mergePatchTaskSet(ctx, map[string]any{"spec": map[string]any{"tasks": gone, "actorDispatch": gone}})
+	if err == nil || apierr.IsNotFound(err) {
+		var result *wfv1.WorkflowTaskResult
+		result, err = woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace).Get(ctx, node.ID, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			return result, false
+		case apierr.IsNotFound(err):
+			return nil, false
 		}
 	}
-	if err == nil {
-		woc.actorTaskClaimed = true
-	} else {
-		woc.log.WithField("nodeID", node.ID).WithError(err).Warn(ctx, "Failed to claim the task of an actor step that ends; waiting for its result as if it were out")
-	}
-	return nil, err != nil
+	woc.log.WithField("nodeID", node.ID).WithError(err).Warn(ctx, "Failed to withdraw the task of an actor step that ends; waiting for its result as if it were out")
+	return nil, true
 }
 
 // interruptActorNode ends the unended actor node with phase and message, as
@@ -94,7 +91,7 @@ func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.No
 	if node.Phase.Completed() {
 		return true
 	}
-	result, inDoubt := woc.claimActorTask(ctx, node, phase, message)
+	result, inDoubt := woc.withdrawActorTask(ctx, node)
 	if result != nil {
 		// It may have come after this operation read the results: the step
 		// may have been handed out, or have ended, first.

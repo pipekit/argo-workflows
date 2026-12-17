@@ -334,11 +334,12 @@ func (s *Server) nextTask(ctx context.Context, caller identity) (*actor.Task, er
 }
 
 // handOut creates the task's result, unless an earlier hand-out did, and
-// returns the task, or nil if its result is already complete. The task
-// carries the absolute deadline the controller set when it dispatched it, so
-// a task offered again after a restart keeps its deadline. Its S3 artifacts
-// are given by URLs signed now; a task whose artifacts can't be is failed
-// with why, and never reaches its actor.
+// returns the task, or nil if its result is already complete or the controller
+// has taken the task back (confirmOffer). The task carries the absolute
+// deadline the controller set when it dispatched it, so a task offered again
+// after a restart keeps its deadline. Its S3 artifacts are given by URLs
+// signed now; a task whose artifacts can't be is failed with why, and never
+// reaches its actor.
 func (s *Server) handOut(ctx context.Context, nodeID string, at wfv1.ActorTask, tmpl wfv1.Template) (*actor.Task, error) {
 	newResult := common.NewTaskResult(s.cfg.Namespace, nodeID, s.cfg.WorkflowName, s.cfg.WorkflowUID, s.cfg.InstanceID)
 	if err := recordHandedOut(newResult, at, tmpl); err != nil {
@@ -350,6 +351,9 @@ func (s *Server) handOut(ctx context.Context, nodeID string, at wfv1.ActorTask, 
 	}
 	if completed(result) {
 		return nil, nil
+	}
+	if offered, err := s.confirmOffer(ctx, nodeID, result.UID); err != nil || !offered {
+		return nil, err
 	}
 	task := &actor.Task{
 		NodeID:                    nodeID,
@@ -376,6 +380,35 @@ func (s *Server) handOut(ctx context.Context, nodeID string, at wfv1.ActorTask, 
 		return nil, nil
 	}
 	return task, nil
+}
+
+// confirmOffer reports whether the task set still offers the task whose result,
+// with the uid, argo-agent has created. The controller takes a task back by
+// removing it and then looking for its result, so once the result exists a
+// task still there is argo-agent's to hand out. The result of one that is gone
+// is completed, as the controller may have seen it and wait for it. Once the
+// workflow has completed nothing waits, and the result is left as it is: if it
+// outlives the workflow's other results, a retried step's task is handed out
+// with it.
+func (s *Server) confirmOffer(ctx context.Context, nodeID string, uid types.UID) (bool, error) {
+	ts, err := s.store.getTaskSet(ctx)
+	switch {
+	case apierr.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("failed to check that the task is still on offer: %w", err)
+	}
+	if _, ok := ts.Spec.ActorDispatch[nodeID]; ok {
+		return true, nil
+	}
+	if ts.Labels[common.LabelKeyCompleted] == "true" {
+		return false, nil
+	}
+	withdrawn := wfv1.NodeResult{Phase: wfv1.NodeFailed, Message: "the step ended before its actor received the task"}
+	if err := s.store.patchResult(ctx, nodeID, uid, withdrawn, true); err != nil && !errors.Is(err, errStale) {
+		return false, fmt.Errorf("failed to complete the result of a task that was taken back: %w", err)
+	}
+	return false, nil
 }
 
 // ownResult is the live result of the caller's task nodeID, refused with 409

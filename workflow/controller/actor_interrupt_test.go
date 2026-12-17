@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -488,7 +489,7 @@ func TestActorStopResultUnreadable(t *testing.T) {
 	failCalls := func(h *actorHarness) *int {
 		calls := new(int)
 		h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("*", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
-			if verb := action.GetVerb(); verb != "create" && verb != "get" {
+			if action.GetVerb() != "get" {
 				return false, nil, nil
 			}
 			*calls++
@@ -536,6 +537,23 @@ func TestActorStopResultUnreadable(t *testing.T) {
 		assert.True(t, h.node("create").Fulfilled())
 		assert.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
 	})
+	t.Run("NotWithdrawn", func(t *testing.T) {
+		h := newActorHarness(t, unstarted(keyedSteps))
+		h.dispatch("create")
+		failed := false
+		h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("patch", "workflowtasksets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failed {
+				return false, nil, nil
+			}
+			failed = true
+			return true, nil, apierr.NewServerTimeout(schema.GroupResource{}, "patch", 1)
+		})
+		h.shutdown(wfv1.ShutdownStrategyStop)
+		h.reconcile()
+		create := h.node("create")
+		assert.Equal(t, wfv1.NodeFailed, create.Phase)
+		assert.False(t, create.Fulfilled(), "argo-agent may hand out a task that could not be removed")
+	})
 	t.Run("NotReadWhenKnown", func(t *testing.T) {
 		h := newActorHarness(t, unstarted(keyedSteps))
 		create := h.dispatch("create")
@@ -551,18 +569,26 @@ func TestActorStopResultUnreadable(t *testing.T) {
 
 // handOutLate is argo-agent handing the task out with a cache that still
 // offers it, after the controller ended its step. It reports whether the task
-// went out, which the task's result, created or already there, decides.
+// went out: argo-agent creates its result, and then reads whether the task set
+// still offers it.
 func (h *actorHarness) handOutLate(nodeID string) bool {
 	h.t.Helper()
 	results := h.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(h.wf.Namespace)
 	_, err := results.Create(h.ctx(), common.NewTaskResult(h.wf.Namespace, nodeID, h.wf.Name, h.wf.UID, ""), metav1.CreateOptions{})
-	if err == nil {
-		return true
-	}
-	require.True(h.t, apierr.IsAlreadyExists(err), err)
-	live, err := results.Get(h.ctx(), nodeID, metav1.GetOptions{})
 	require.NoError(h.t, err)
-	return !outputsFinalized(live)
+	return h.offered(nodeID)
+}
+
+// withdrawals are the places, in the client's calls, of the first patch that
+// takes a task off offer, and of the first read of a task result.
+func (h *actorHarness) withdrawals() (removed, read int) {
+	actions := h.controller.wfclientset.(*fakewfclientset.Clientset).Actions()
+	removed = slices.IndexFunc(actions, func(a k8stesting.Action) bool {
+		patch, ok := a.(k8stesting.PatchAction)
+		return ok && a.GetResource().Resource == "workflowtasksets" && strings.Contains(string(patch.GetPatch()), `"actorDispatch":{"`) && strings.Contains(string(patch.GetPatch()), `:null`)
+	})
+	read = slices.IndexFunc(actions, func(a k8stesting.Action) bool { return a.Matches("get", "workflowtaskresults") })
+	return removed, read
 }
 
 // endedSteps runs create, whose ending the tests look at, beside other, which
@@ -610,12 +636,16 @@ func TestActorTaskNotHandedOutAfterStepEnded(t *testing.T) {
 			require.NotNil(t, create.ActorTask, create.Message)
 			h.handOut(h.dispatch("other").ID)
 			end(h)
+			h.controller.wfclientset.(*fakewfclientset.Clientset).ClearActions()
 			h.reconcileOnce()
 			create = h.node("create")
 			require.Equal(t, wfv1.NodeFailed, create.Phase)
 			require.True(t, create.Fulfilled(), "nothing to wait for")
 			require.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
-			assert.False(t, h.handOutLate(create.ID), "the controller and argo-agent can't both have the task")
+			removed, read := h.withdrawals()
+			require.NotEqual(t, -1, removed)
+			assert.Less(t, removed, read, "a task handed out before it was removed is found only by a read that follows")
+			assert.False(t, h.handOutLate(create.ID), "the controller has taken the task back")
 		})
 	}
 }
@@ -646,52 +676,18 @@ func TestActorPendingTimeoutBeforeResultIsCached(t *testing.T) {
 	assert.True(t, h.node("create").Fulfilled())
 }
 
-// If the workflow's write fails after the controller claimed an ended step's
-// task, the claim ends the step the same way in the next operation.
-func TestActorTaskClaimSurvivesFailedWrite(t *testing.T) {
+// If the workflow's write fails after the controller withdrew an ended step's
+// task, and the next operation doesn't end the step, its task is offered again.
+func TestActorTaskOfferedAgainAfterFailedWrite(t *testing.T) {
 	h := newActorHarness(t, endedSteps)
-	h.dispatch("create")
+	create := h.dispatch("create")
 	h.handOut(h.dispatch("other").ID)
 	before := h.stored()
 	h.expire("create")
 	h.reconcileOnce()
+	require.False(t, h.offered(create.ID))
 	h.updateStored(func(wf *wfv1.Workflow) { wf.Status = before.Status })
 	h.reconcileOnce()
-	create := h.node("create")
-	assert.Equal(t, wfv1.NodeFailed, create.Phase)
-	assert.Equal(t, ErrTimeout.Error(), create.Message)
-	assert.True(t, create.Fulfilled())
-}
-
-// A workflow that completes as the controller claims a task deletes the claim,
-// which a consistent list finds: left over, it would end the step at once when
-// the workflow is retried.
-func TestActorTaskClaimDeletedOnCompletion(t *testing.T) {
-	for name, tc := range map[string]struct {
-		handedOut bool
-		want      string
-	}{
-		"Claimed":   {false, ""},
-		"HandedOut": {true, "0"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newActorHarness(t, unstarted(keyedSteps))
-			create := h.dispatch("create")
-			require.NotNil(t, create.ActorTask, create.Message)
-			var versions []string
-			h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("delete-collection", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				versions = append(versions, action.(k8stesting.DeleteCollectionActionImpl).ListOptions.ResourceVersion)
-				return false, nil, nil
-			})
-			if tc.handedOut {
-				h.handOut(create.ID)
-				h.complete(create.ID, wfv1.NodeFailed, "failed")
-			} else {
-				h.shutdown(wfv1.ShutdownStrategyStop)
-			}
-			h.reconcileOnce()
-			require.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
-			assert.Equal(t, []string{tc.want}, versions)
-		})
-	}
+	assert.True(t, h.offered(create.ID))
+	assert.Equal(t, wfv1.NodeSucceeded, h.runStep("create").Phase)
 }

@@ -232,6 +232,11 @@ func (s *store) createResult(ctx context.Context, result *wfv1.WorkflowTaskResul
 	return results.Patch(ctx, result.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 }
 
+// getTaskSet reads the workflow's task set from the API server.
+func (s *store) getTaskSet(ctx context.Context) (*wfv1.WorkflowTaskSet, error) {
+	return s.client.ArgoprojV1alpha1().WorkflowTaskSets(s.namespace).Get(ctx, s.workflowName, metav1.GetOptions{})
+}
+
 // getResult reads the node's task result from the API server.
 func (s *store) getResult(ctx context.Context, nodeID string) (*wfv1.WorkflowTaskResult, error) {
 	return s.client.ArgoprojV1alpha1().WorkflowTaskResults(s.namespace).Get(ctx, nodeID, metav1.GetOptions{})

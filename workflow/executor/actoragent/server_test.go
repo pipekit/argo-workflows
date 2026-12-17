@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -426,16 +428,49 @@ func TestHandOut(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, resp.status)
 }
 
-// TestTaskClaimedByControllerNotHandedOut checks that a task whose result the
-// controller created first, complete, to end its step, is not handed out while
-// argo-agent's caches have neither that result nor the task's removal.
-func TestTaskClaimedByControllerNotHandedOut(t *testing.T) {
-	h := newHarness(t, taskSet(map[string]string{"wf-1": "a-1"}), existingResult("wf-1", true))
-	require.NoError(t, h.server.store.results.GetStore().Delete(existingResult("wf-1", true)))
-	require.Equal(t, []string{"wf-1"}, h.server.offers(identity{atespace: testAtespace, name: "a-1"}))
-	task, resp := h.nextTask("a-1", 100*time.Millisecond)
-	assert.Nil(t, task)
-	assert.Equal(t, http.StatusNoContent, resp.status, resp.body)
+// TestWithdrawnTaskNotHandedOut checks that a task the controller has taken
+// back is not handed out while argo-agent's cache still offers it, and that
+// argo-agent looks for the task only once the task's result exists, as the
+// controller looks for the result once it has removed the task.
+func TestWithdrawnTaskNotHandedOut(t *testing.T) {
+	withdrawn := func(completed string) *wfv1.WorkflowTaskSet {
+		ts := taskSet(map[string]string{"wf-2": "b-1"})
+		ts.Labels = map[string]string{common.LabelKeyCompleted: completed}
+		return ts
+	}
+	for name, tc := range map[string]struct {
+		live       *wfv1.WorkflowTaskSet
+		err        error
+		status     int
+		wantClosed bool
+	}{
+		"running":    {live: withdrawn("false"), status: http.StatusNoContent, wantClosed: true},
+		"completed":  {live: withdrawn("true"), status: http.StatusNoContent},
+		"deleted":    {err: apierr.NewNotFound(schema.GroupResource{}, testWorkflow), status: http.StatusNoContent},
+		"unreadable": {err: apierr.NewServiceUnavailable("down"), status: http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, taskSet(map[string]string{"wf-1": "a-1"}))
+			h.client.PrependReactor("get", "workflowtasksets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, tc.live, tc.err
+			})
+			h.client.ClearActions()
+			task, resp := h.nextTask("a-1", 100*time.Millisecond)
+			assert.Nil(t, task)
+			assert.Equal(t, tc.status, resp.status, resp.body)
+			result := h.result("wf-1")
+			assert.Equal(t, tc.wantClosed, completed(result))
+			if tc.wantClosed {
+				assert.Equal(t, wfv1.NodeFailed, result.Phase)
+				assert.Equal(t, "the step ended before its actor received the task", result.Message)
+			}
+			actions := h.client.Actions()
+			first := func(verb, resource string) int {
+				return slices.IndexFunc(actions, func(a k8stesting.Action) bool { return a.Matches(verb, resource) })
+			}
+			assert.Less(t, first("create", "workflowtaskresults"), first("get", "workflowtasksets"))
+		})
+	}
 }
 
 // TestScopeChecked checks that a task is handed only to the actor of its
