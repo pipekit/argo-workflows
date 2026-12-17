@@ -2,6 +2,7 @@ package actor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,10 @@ const AgentKeyPlaceholder = actors.AgentKeyPlaceholder
 // for argo-agent's answer.
 const pollMargin = 10 * time.Second
 
+// defaultRequestTimeout is how long the executor waits for argo-agent's answer
+// to any other request, so one that never comes can't hold up the actor.
+const defaultRequestTimeout = 30 * time.Second
+
 // Client calls the workflow's argo-agent.
 type Client struct {
 	// AgentURL is argo-agent's base URL, with AgentKeyPlaceholder for the
@@ -39,6 +44,9 @@ type Client struct {
 	NameFile string
 	// HTTP makes the requests; nil means http.DefaultClient.
 	HTTP *http.Client
+	// RequestTimeout bounds each request but a long poll; zero means
+	// defaultRequestTimeout.
+	RequestTimeout time.Duration
 }
 
 // nextTask long-polls for the actor's next task, for up to wait. It
@@ -137,7 +145,8 @@ func (c *Client) baseURL() (string, error) {
 // set, and decodes a 200 OK answer into out if set. A wait above zero makes
 // it a long poll. It returns the answer's status with an error for any
 // status but 2xx, transient (util/errors.IsTransientErr) when trying again
-// may succeed: a failed connection, 429 Too Many Requests or any 5xx.
+// may succeed: a failed connection, no answer in time, 429 Too Many Requests
+// or any 5xx.
 func (c *Client) do(ctx context.Context, method, path string, wait time.Duration, body, out any) (int, error) {
 	base, err := c.baseURL()
 	if err != nil {
@@ -147,12 +156,13 @@ func (c *Client) do(ctx context.Context, method, path string, wait time.Duration
 	if err != nil {
 		return 0, err
 	}
+	timeout := cmp.Or(c.RequestTimeout, defaultRequestTimeout)
 	if wait > 0 {
 		u.RawQuery = url.Values{WaitParam: {wait.String()}}.Encode()
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, wait+pollMargin)
-		defer cancel()
+		timeout = wait + pollMargin
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var reader io.Reader
 	if body != nil {
 		data, marshalErr := json.Marshal(body)
@@ -166,7 +176,7 @@ func (c *Client) do(ctx context.Context, method, path string, wait time.Duration
 		}
 		reader = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
+	req, err := http.NewRequestWithContext(reqCtx, method, u.String(), reader)
 	if err != nil {
 		return 0, err
 	}
@@ -213,6 +223,9 @@ type taskChannel struct {
 	nodeID      string
 	interrupted chan struct{}
 	stopWatch   func()
+	// rewriteStart is when the source first tried to write the result again.
+	// Only the source uses it.
+	rewriteStart time.Time
 
 	mu sync.Mutex
 	// unwritten is the last result WriteResult failed to write, nil once

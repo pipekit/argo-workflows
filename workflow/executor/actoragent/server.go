@@ -390,10 +390,11 @@ func (s *Server) handOut(ctx context.Context, nodeID string, at wfv1.ActorTask, 
 // is completed, as the controller may have seen it and wait for it, but with no
 // phase: the step never ran, and the controller has its own reason for ending
 // it. That holds for a result from an earlier hand-out too: an executor that
-// asks for a task runs none, and first writes any result it still has. Once the
-// workflow has completed nothing waits, and the result is left as it is: if it
-// outlives the workflow's other results, a retried step's task is handed out
-// with it.
+// asks for a task runs none, and keeps trying to write a result it still has
+// before it asks, for far longer than this task set's copy lags behind
+// (actor.ResultPath). Once the workflow has completed nothing waits, and the
+// result is left as it is: if it outlives the workflow's other results, a
+// retried step's task is handed out with it.
 func (s *Server) confirmOffer(ctx context.Context, nodeID string, uid types.UID) (bool, error) {
 	ts, err := s.store.getTaskSet(ctx)
 	switch {

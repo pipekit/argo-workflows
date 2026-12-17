@@ -49,7 +49,9 @@ const (
 	// answers 200 OK with a Task as soon as it has one for the actor, or
 	// 204 No Content once WaitParam has passed without one. A task stays
 	// on offer until its result is written, so after a restart argo-agent
-	// offers a task again that the executor may already have run.
+	// offers a task again that the executor may already have run. The
+	// executor asks only once it runs no task and has tried to write any
+	// result it still has (ResultPath).
 	TaskPath = "/actor/v1/task"
 	// ControlPath is GET: whether the task was interrupted. A long poll:
 	// argo-agent answers 410 Gone as soon as the controller interrupts the
@@ -59,9 +61,12 @@ const (
 	ControlPath = "/actor/v1/tasks/{nodeID}/control"
 	// ResultPath is PUT, with a ResultRequest: the task's final result,
 	// which completes it. 2xx means written. The executor retries 429 Too
-	// Many Requests, any 5xx and a failed connection; any other answer,
-	// such as 409 Conflict for a task whose node is already fulfilled or
-	// isn't the actor's, is final. 413 Content Too Large and 422
+	// Many Requests, any 5xx and a failed connection. 409 Conflict, for a
+	// task whose node is already fulfilled or isn't the actor's, is final
+	// unless argo-agent offers the task again. A result not written for any
+	// other reason is sent again each time before the executor asks for a
+	// task, and for the first minute it asks for none while argo-agent still
+	// can't be reached or answers 429 or 5xx. 413 Content Too Large and 422
 	// Unprocessable Content mean this result can never be stored: the
 	// executor writes a short one in its place. An interrupted task's final
 	// result is still taken.

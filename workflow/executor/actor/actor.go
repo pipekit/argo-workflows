@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	errorsutil "github.com/argoproj/argo-workflows/v4/util/errors"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor"
 )
@@ -22,6 +24,10 @@ const (
 	// again after a failed poll, or after argo-agent offered a task it has
 	// already run.
 	DefaultRetryInterval = 5 * time.Second
+	// defaultRewriteWait is how long a result that still can't be written
+	// keeps the actor from asking for a task: well over the moment for which
+	// argo-agent may still offer a task the controller has taken back.
+	defaultRewriteWait = time.Minute
 )
 
 // Config is how an actor's executor finds argo-agent and keeps its
@@ -90,6 +96,8 @@ type Source struct {
 	TasksDir      string
 	PollWait      time.Duration
 	RetryInterval time.Duration
+	// rewriteWait is defaultRewriteWait if zero.
+	rewriteWait time.Duration
 
 	// seen holds the channel of every task taken, by node ID. Only the
 	// task source's caller, the harness, uses it, one task at a time. None
@@ -111,7 +119,10 @@ func (s *Source) Next(ctx context.Context) (executor.Task, bool, error) {
 		s.seen = map[string]*taskChannel{}
 	}
 	for ctx.Err() == nil {
-		s.writeUnwritten(ctx)
+		if !s.writeUnwritten(ctx) {
+			sleep(ctx, s.retryInterval())
+			continue
+		}
 		t, err := s.Client.nextTask(ctx, s.pollWait())
 		switch {
 		case err != nil:
@@ -147,22 +158,35 @@ func (s *Source) Next(ctx context.Context) (executor.Task, bool, error) {
 	return executor.Task{}, false, nil
 }
 
-// writeUnwritten tries once more to write the results that couldn't be. It
-// comes before the actor asks for a task: argo-agent may take that to mean that
-// a task the controller has taken back since never reached the actor.
-func (s *Source) writeUnwritten(ctx context.Context) {
+// writeUnwritten tries once more to write the results that couldn't be, and
+// reports whether the actor may ask for a task: not while one may still be
+// written by trying again, for up to rewriteWait. argo-agent takes an actor
+// that asks for a task to have nothing left to write, so it would complete the
+// result of a task the controller has taken back since as one that never
+// reached the actor.
+func (s *Source) writeUnwritten(ctx context.Context) bool {
+	written := true
 	for nodeID, ch := range s.seen {
 		result, refused := ch.unwrittenResult()
 		if result == nil || refused {
 			continue
 		}
+		if ch.rewriteStart.IsZero() {
+			ch.rewriteStart = time.Now()
+		}
 		logger := logging.RequireLoggerFromContext(ctx).WithField("nodeID", nodeID)
 		if err := ch.WriteResult(ctx, *result); err != nil {
 			logger.WithError(err).Warn(ctx, "Failed to write a task's result again")
+			// Not for ever: the same result may fail each time, and the actor
+			// must get to its next task.
+			if errorsutil.IsTransientErrQuiet(ctx, err) && time.Since(ch.rewriteStart) < cmp.Or(s.rewriteWait, defaultRewriteWait) {
+				written = false
+			}
 			continue
 		}
 		logger.Info(ctx, "Wrote a task's result that couldn't be written before")
 	}
+	return written
 }
 
 // offeredAgain handles a task argo-agent offered again after the actor

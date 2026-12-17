@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	errorsutil "github.com/argoproj/argo-workflows/v4/util/errors"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor"
@@ -44,8 +46,10 @@ type fakeAgent struct {
 	results chan result
 	// progress receives every progress reported.
 	progress chan wfv1.Progress
-	// failResults is how many result writes to answer 503 first.
+	// failResults is how many result writes to answer 503 first, or
+	// failStatus if set.
 	failResults atomic.Int32
+	failStatus  atomic.Int32
 	// refuseResults is how many result writes to answer 409 first, which
 	// the executor doesn't retry.
 	refuseResults  atomic.Int32
@@ -54,6 +58,8 @@ type fakeAgent struct {
 	mu         sync.Mutex
 	interrupts map[string]chan struct{}
 	headers    []http.Header
+	// requests are the method and path of every request but a control poll.
+	requests []string
 }
 
 type result struct {
@@ -93,7 +99,7 @@ func newFakeAgent(t *testing.T) *fakeAgent {
 		a.record(r)
 		a.resultAttempts.Add(1)
 		if a.failResults.Add(-1) >= 0 {
-			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			http.Error(w, "restarting", cmp.Or(int(a.failStatus.Load()), http.StatusServiceUnavailable))
 			return
 		}
 		if a.refuseResults.Add(-1) >= 0 {
@@ -135,6 +141,9 @@ func (a *fakeAgent) record(r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.headers = append(a.headers, r.Header.Clone())
+	if r.Pattern != "GET "+ControlPath {
+		a.requests = append(a.requests, r.Method+" "+r.URL.Path)
+	}
 }
 
 func (a *fakeAgent) interrupt(nodeID string) chan struct{} {
@@ -286,8 +295,10 @@ func TestRun_WorkingDir(t *testing.T) {
 func TestRun_StopsTaskAtDeadline(t *testing.T) {
 	agent := newFakeAgent(t)
 	startActor(t, agent, time.Second)
-	task := shellTask("wf-1", "sleep 30")
-	task.Deadline = &metav1.Time{Time: time.Now().Add(time.Second)}
+	started := filepath.Join(t.TempDir(), "started")
+	task := shellTask("wf-1", `touch "$STARTED"; sleep 30`, apiv1.EnvVar{Name: "STARTED", Value: started})
+	// Sent in whole seconds, so up to a second sooner.
+	task.Deadline = &metav1.Time{Time: time.Now().Add(2 * time.Second)}
 	start := time.Now()
 	agent.offers <- task
 
@@ -295,6 +306,7 @@ func TestRun_StopsTaskAtDeadline(t *testing.T) {
 	assert.Less(t, time.Since(start), 10*time.Second)
 	assert.Equal(t, wfv1.NodeFailed, got.result.Phase)
 	assert.Equal(t, common.DeadlineExceededMessage, got.result.Message)
+	assert.FileExists(t, started, "the deadline passed before the command ran")
 }
 
 func TestRun_DoesNotStartTaskPastDeadline(t *testing.T) {
@@ -423,37 +435,99 @@ func TestRun_WritesLostResultWhenReoffered(t *testing.T) {
 	assert.Equal(t, "run\n", string(data))
 }
 
-// A result the executor gave up writing is written before the actor asks for
-// another task, though its own isn't offered again: argo-agent takes a task the
-// controller has withdrawn as never received once the actor asks for one.
-func TestRun_WritesLostResultBeforeNextTask(t *testing.T) {
+// sourceWithLostResult is a source whose task wf-1 is over, but whose result
+// fail made argo-agent not take, with wf-2 on offer. rewriteWait is the
+// source's.
+func sourceWithLostResult(ctx context.Context, t *testing.T, rewriteWait time.Duration, fail func(*fakeAgent)) (*fakeAgent, *Source) {
+	t.Helper()
 	agent := newFakeAgent(t)
-	client := &Client{AgentURL: agent.URL, NameFile: writeNameFile(t)}
-	ctx, cancel := context.WithTimeout(logging.TestContext(t.Context()), 10*time.Second)
-	defer cancel()
-	source := &Source{Client: client, TasksDir: t.TempDir(), PollWait: 50 * time.Millisecond, RetryInterval: 10 * time.Millisecond}
+	source := &Source{
+		Client:        &Client{AgentURL: agent.URL, NameFile: writeNameFile(t)},
+		TasksDir:      t.TempDir(),
+		PollWait:      50 * time.Millisecond,
+		RetryInterval: 10 * time.Millisecond,
+		rewriteWait:   rewriteWait,
+	}
+	t.Cleanup(source.endCurrent)
 	agent.offers <- shellTask("wf-1", "true")
 	_, ok, err := source.Next(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)
-	agent.failResults.Store(2)
+	fail(agent)
 	require.Error(t, source.current.WriteResult(ctx, wfv1.NodeResult{Phase: wfv1.NodeSucceeded}))
+	agent.offers <- shellTask("wf-2", "true")
+	return agent, source
+}
 
-	go func() {
-		select {
-		case got := <-agent.results:
-			assert.Equal(t, "wf-1", got.nodeID)
-		case <-ctx.Done():
-			return
-		}
-		assert.Equal(t, int32(3), agent.resultAttempts.Load(), "tried on each poll until written")
-		agent.offers <- shellTask("wf-2", "true")
-	}()
-	next, ok, err := source.Next(ctx)
-	require.NoError(t, err)
-	require.True(t, ok, "wf-1's result is written while no task is on offer")
-	assert.Equal(t, "wf-2", next.Config.NodeID)
-	source.endCurrent()
+// What the executor does with a result it gave up writing before it asks for
+// another task, though the result's own task isn't offered again: argo-agent
+// takes a task the controller has withdrawn as never received once the actor
+// asks for one.
+func TestSource_LostResultBeforeNextTask(t *testing.T) {
+	const (
+		ask   = "GET /actor/v1/task"
+		write = "PUT /actor/v1/tasks/wf-1/result"
+	)
+	for name, tc := range map[string]struct {
+		rewriteWait time.Duration
+		fail        func(*fakeAgent)
+		requests    []string
+		written     bool
+	}{
+		"written before it asks, however often that fails": {
+			rewriteWait: time.Minute,
+			fail:        func(a *fakeAgent) { a.failResults.Store(3) },
+			requests:    []string{ask, write, write, write, write, ask},
+			written:     true,
+		},
+		"refused, so not sent again": {
+			rewriteWait: time.Minute,
+			fail:        func(a *fakeAgent) { a.refuseResults.Store(1) },
+			requests:    []string{ask, write, ask},
+		},
+		"answered for good, so sent once more": {
+			rewriteWait: time.Minute,
+			fail:        func(a *fakeAgent) { a.failStatus.Store(http.StatusBadRequest); a.failResults.Store(10) },
+			requests:    []string{ask, write, write, ask},
+		},
+		"still failing after rewriteWait": {
+			rewriteWait: time.Nanosecond,
+			fail:        func(a *fakeAgent) { a.failResults.Store(10) },
+			requests:    []string{ask, write, write, ask},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(logging.TestContext(t.Context()), 10*time.Second)
+			defer cancel()
+			agent, source := sourceWithLostResult(ctx, t, tc.rewriteWait, tc.fail)
+			next, ok, err := source.Next(ctx)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, "wf-2", next.Config.NodeID)
+			agent.mu.Lock()
+			assert.Equal(t, tc.requests, agent.requests)
+			agent.mu.Unlock()
+			if tc.written {
+				assert.Equal(t, "wf-1", agent.nextResult(t).nodeID)
+			}
+			assert.Empty(t, agent.results)
+		})
+	}
+}
+
+// A request argo-agent never answers fails in time, as one to try again.
+func TestClient_RequestTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	ctx, cancel := context.WithTimeout(logging.TestContext(t.Context()), 10*time.Second)
+	defer cancel()
+	c := &Client{AgentURL: srv.URL, NameFile: writeNameFile(t), RequestTimeout: 50 * time.Millisecond}
+	err := c.writeResult(ctx, "wf-1", wfv1.NodeResult{Phase: wfv1.NodeSucceeded})
+	require.Error(t, err)
+	require.NoError(t, ctx.Err(), "it waited for the caller's context instead")
+	assert.True(t, errorsutil.IsTransientErr(ctx, err), err)
 }
 
 // TestRun_ClearsOutputPathsBeforeRunning checks that a step's declared
