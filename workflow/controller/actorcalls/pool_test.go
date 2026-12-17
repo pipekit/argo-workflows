@@ -217,19 +217,12 @@ func TestActorPoolStopReturnsDroppedCalls(t *testing.T) {
 	assert.Empty(t, pool.Stop(), "stopping again drops nothing")
 }
 
-// panicRuntime is a runtime whose Start panics.
-type panicRuntime struct{ actors.Runtime }
-
-func (panicRuntime) Start(context.Context, actors.StartRequest) (actors.StartResult, error) {
-	panic("a bug in the runtime")
-}
-
 // A call that panics fails, with an error that is not retried, and leaves
 // every goroutine of the pool running.
 func TestActorPoolCallPanics(t *testing.T) {
 	rt := fake.New()
 	rt.AddNamespace("default", "argo-default")
-	pool, queued := newTestActorPool(t, panicRuntime{rt}, testingclock.NewFakeClock(time.Now()))
+	pool, queued := newTestActorPool(t, fake.Panicking{Runtime: rt}, testingclock.NewFakeClock(time.Now()))
 	var panics atomic.Int32
 	pool.onPanic = func(context.Context) { panics.Add(1) }
 	calls := NewCaller(pool, "default/wf")

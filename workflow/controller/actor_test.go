@@ -1321,18 +1321,11 @@ func TestActorNamespaceMappedElsewhere(t *testing.T) {
 	}
 }
 
-// panickingRuntime is a runtime whose Start panics.
-type panickingRuntime struct{ actors.Runtime }
-
-func (panickingRuntime) Start(context.Context, actors.StartRequest) (actors.StartResult, error) {
-	panic("a bug in the runtime")
-}
-
 // A runtime call that panics fails its step, and is counted as a panic of the
 // operation itself is.
 func TestActorRuntimePanicCounted(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
-	h.setRuntime(panickingRuntime{h.rt}, ActorSettings{})
+	h.setRuntime(fake.Panicking{Runtime: h.rt}, ActorSettings{})
 	for range 5 {
 		h.reconcile()
 		h.readyAgentIfCreated()
