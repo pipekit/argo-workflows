@@ -483,6 +483,50 @@ func TestActorStopBeforeResultIsCached(t *testing.T) {
 	assert.Equal(t, actors.StateRunning, status.State, "the actor is not suspended while its command runs")
 }
 
+// A step that ended just before its workflow was stopped, or before its
+// pendingTimeout passed, keeps its own result, though the informer has not
+// delivered it yet.
+func TestActorEndedBeforeResultIsCached(t *testing.T) {
+	for name, end := range endings {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, endedSteps)
+			create := h.dispatch("create")
+			require.NotNil(t, create.ActorTask, create.Message)
+			h.complete(create.ID, wfv1.NodeSucceeded, "")
+			h.uncacheResult(create.ID)
+			end(h)
+			h.reconcileOnce()
+			create = h.node("create")
+			assert.Equal(t, wfv1.NodeSucceeded, create.Phase, create.Message)
+			assert.True(t, create.Fulfilled())
+			assert.Equal(t, &wfv1.Outputs{ExitCode: new("0")}, create.Outputs)
+		})
+	}
+}
+
+// A stopped step that waits for its task's final result keeps its phase and
+// message when argo-agent's pod then fails.
+func TestActorStoppedStepKeptWhenAgentFails(t *testing.T) {
+	h := newActorHarness(t, keyedSteps)
+	create := h.dispatch("create")
+	h.handOut(create.ID)
+	h.reconcile()
+	h.shutdown(wfv1.ShutdownStrategyStop)
+	h.reconcile()
+	stopped := h.node("create")
+	require.Equal(t, wfv1.NodeFailed, stopped.Phase)
+	require.False(t, stopped.Fulfilled(), "it waits for the task's final result")
+
+	pod := h.agentPod()
+	pod.Status.Phase = apiv1.PodFailed
+	pod.Status.Message = "The node was low on resource: memory."
+	h.woc = newWorkflowOperationCtx(h.ctx(), h.stored(), h.controller)
+	h.woc.updateAgentPodStatus(h.ctx(), pod)
+	node, err := h.woc.wf.Status.Nodes.Get(create.ID)
+	require.NoError(t, err)
+	assert.Equal(t, stopped, node)
+}
+
 // When it cannot be made certain whether an interrupted step's task is out, the step
 // waits as if it were, for the grace period at most.
 func TestActorStopResultUnreadable(t *testing.T) {

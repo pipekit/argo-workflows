@@ -1305,3 +1305,22 @@ func TestClient_InterruptedWhenTaskGone(t *testing.T) {
 		})
 	}
 }
+
+// A result that can't be stored keeps only the start of a long message, cut
+// between characters, so that the short result can be stored.
+func TestUnstorableResultCutsMessage(t *testing.T) {
+	const suffix = "; the step's result can't be stored"
+	start := strings.Repeat("x", maxKeptMessageBytes-1)
+	for name, tc := range map[string]struct{ message, kept string }{
+		"at the limit":        {start + "y", start + "y"},
+		"over the limit":      {start + "yz", start + "y..."},
+		"through a character": {start + "é", start + "..."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			short := unstorableResult(wfv1.NodeResult{Phase: wfv1.NodeFailed, Message: tc.message})
+			kept, _, found := strings.Cut(short.Message, suffix)
+			assert.True(t, found, short.Message)
+			assert.Equal(t, tc.kept, kept)
+		})
+	}
+}
