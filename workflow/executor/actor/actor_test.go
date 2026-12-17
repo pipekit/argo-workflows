@@ -423,6 +423,39 @@ func TestRun_WritesLostResultWhenReoffered(t *testing.T) {
 	assert.Equal(t, "run\n", string(data))
 }
 
+// A result the executor gave up writing is written before the actor asks for
+// another task, though its own isn't offered again: argo-agent takes a task the
+// controller has withdrawn as never received once the actor asks for one.
+func TestRun_WritesLostResultBeforeNextTask(t *testing.T) {
+	agent := newFakeAgent(t)
+	client := &Client{AgentURL: agent.URL, NameFile: writeNameFile(t)}
+	ctx, cancel := context.WithTimeout(logging.TestContext(t.Context()), 10*time.Second)
+	defer cancel()
+	source := &Source{Client: client, TasksDir: t.TempDir(), PollWait: 50 * time.Millisecond, RetryInterval: 10 * time.Millisecond}
+	agent.offers <- shellTask("wf-1", "true")
+	_, ok, err := source.Next(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	agent.failResults.Store(2)
+	require.Error(t, source.current.WriteResult(ctx, wfv1.NodeResult{Phase: wfv1.NodeSucceeded}))
+
+	go func() {
+		select {
+		case got := <-agent.results:
+			assert.Equal(t, "wf-1", got.nodeID)
+		case <-ctx.Done():
+			return
+		}
+		assert.Equal(t, int32(3), agent.resultAttempts.Load(), "tried on each poll until written")
+		agent.offers <- shellTask("wf-2", "true")
+	}()
+	next, ok, err := source.Next(ctx)
+	require.NoError(t, err)
+	require.True(t, ok, "wf-1's result is written while no task is on offer")
+	assert.Equal(t, "wf-2", next.Config.NodeID)
+	source.endCurrent()
+}
+
 // TestRun_ClearsOutputPathsBeforeRunning checks that a step's declared
 // output paths are cleared of what an earlier step in the actor left before
 // its command runs, so a step that writes nothing there reports nothing of

@@ -651,10 +651,10 @@ var endedSteps = unstarted(actorWorkflow(`
     actor: {key: t, image: "` + actorImage + `", command: ["true"]}
 `))
 
-// expire makes the node of display name name have started two hours ago.
-func (h *actorHarness) expire(name string) {
+// expireCreate makes the create step have started two hours ago.
+func (h *actorHarness) expireCreate() {
 	h.t.Helper()
-	id := h.node(name).ID
+	id := h.node("create").ID
 	h.updateStored(func(wf *wfv1.Workflow) {
 		node := wf.Status.Nodes[id]
 		node.StartedAt = metav1.NewTime(time.Now().Add(-2 * time.Hour))
@@ -666,7 +666,7 @@ func (h *actorHarness) expire(name string) {
 // not known to be handed out.
 var endings = map[string]func(*actorHarness){
 	"Stop":           func(h *actorHarness) { h.shutdown(wfv1.ShutdownStrategyStop) },
-	"PendingTimeout": func(h *actorHarness) { h.expire("create") },
+	"PendingTimeout": func(h *actorHarness) { h.expireCreate() },
 }
 
 // Once the controller has ended a step as never handed out, argo-agent does
@@ -703,7 +703,7 @@ func TestActorPendingTimeoutBeforeResultIsCached(t *testing.T) {
 	require.NotNil(t, create.ActorTask, create.Message)
 	h.handOut(create.ID)
 	h.uncacheResult(create.ID)
-	h.expire("create")
+	h.expireCreate()
 	h.reconcile()
 	h.reconcile()
 	create = h.node("create")
@@ -721,13 +721,101 @@ func TestActorPendingTimeoutBeforeResultIsCached(t *testing.T) {
 }
 
 // If the workflow's write fails after the controller withdrew an ended step's
+// task, and argo-agent was handing it out, the next operation ends the step
+// with the controller's reason all the same, or, with none any more, says what
+// happened rather than wait for a task that can't be offered again.
+func TestActorTaskTakenBackThenFailedWrite(t *testing.T) {
+	for name, tc := range map[string]struct {
+		end     func(*actorHarness)
+		again   bool
+		message string
+	}{
+		"Stop":           {end: endings["Stop"], again: true, message: "Stopped with strategy 'Stop'"},
+		"PendingTimeout": {end: endings["PendingTimeout"], again: true, message: ErrTimeout.Error()},
+		"NoLongerEnded":  {end: endings["PendingTimeout"], message: "the step's task was taken back before its actor received it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, endedSteps)
+			create := h.dispatch("create")
+			h.handOut(h.dispatch("other").ID)
+			before := h.stored()
+			tc.end(h)
+			if tc.again {
+				before = h.stored()
+			}
+			h.reconcileOnce()
+			h.updateStored(func(wf *wfv1.Workflow) { wf.Status = before.Status })
+			require.Equal(t, wfv1.NodePending, h.node("create").Phase, "the write failed")
+			h.writeResult(create.ID, true, wfv1.NodeResult{Message: "the controller took the task back before its actor received it"})
+			h.reconcileOnce()
+			create = h.node("create")
+			assert.Equal(t, wfv1.NodeFailed, create.Phase)
+			assert.Equal(t, tc.message, create.Message)
+			assert.True(t, create.Fulfilled(), "nothing to wait for")
+			assert.Zero(t, h.woc.actorGraceLeft(create), "its actor is free")
+		})
+	}
+}
+
+// A step that waits for its task's result, as argo-agent was handing the task
+// out, waits no more once argo-agent says it didn't.
+func TestActorInterruptedStepEndsWhenTaskTakenBack(t *testing.T) {
+	h := newActorHarness(t, endedSteps)
+	create := h.dispatch("create")
+	h.handOut(h.dispatch("other").ID)
+	h.handOut(create.ID)
+	h.expireCreate()
+	h.uncacheResult(create.ID)
+	h.reconcileOnce()
+	create = h.node("create")
+	require.Equal(t, wfv1.NodeFailed, create.Phase)
+	require.False(t, create.Fulfilled())
+	h.writeResult(create.ID, true, wfv1.NodeResult{Message: "taken back"})
+	h.reconcileOnce()
+	create = h.node("create")
+	assert.True(t, create.Fulfilled())
+	assert.Equal(t, ErrTimeout.Error(), create.Message)
+}
+
+// A withdrawn task stays off offer though the same operation writes the task
+// set again, as for a hook.
+func TestActorTaskNotOfferedAgainInSameOperation(t *testing.T) {
+	h := newActorHarness(t, endedSteps)
+	create := h.dispatch("create")
+	h.reconcileOnce()
+	require.Contains(t, h.woc.taskSet, create.ID, "the operation offers it")
+	h.woc.interruptActorNode(h.ctx(), h.node("create"), wfv1.NodeError, "no argo-agent")
+	require.False(t, h.offered(create.ID))
+	h.woc.taskSetReconciliation(h.ctx())
+	assert.False(t, h.offered(create.ID))
+	assert.Contains(t, h.taskSet().Spec.Tasks, h.node("other").ID, "the other tasks stay on offer")
+}
+
+// The results of a completed workflow's actor steps are deleted from a
+// consistent list: one created moments ago and left over would end its step at
+// once when the workflow is retried.
+func TestActorTaskResultsDeletedConsistently(t *testing.T) {
+	h := newActorHarness(t, unstarted(keyedSteps))
+	h.dispatch("create")
+	var versions []string
+	h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("delete-collection", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		versions = append(versions, action.(k8stesting.DeleteCollectionActionImpl).ListOptions.ResourceVersion)
+		return false, nil, nil
+	})
+	h.shutdown(wfv1.ShutdownStrategyStop)
+	h.reconcileOnce()
+	require.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
+	assert.Equal(t, []string{""}, versions)
+}
+
+// If the workflow's write fails after the controller withdrew an ended step's
 // task, and the next operation doesn't end the step, its task is offered again.
 func TestActorTaskOfferedAgainAfterFailedWrite(t *testing.T) {
 	h := newActorHarness(t, endedSteps)
 	create := h.dispatch("create")
 	h.handOut(h.dispatch("other").ID)
 	before := h.stored()
-	h.expire("create")
+	h.expireCreate()
 	h.reconcileOnce()
 	require.False(t, h.offered(create.ID))
 	h.updateStored(func(wf *wfv1.Workflow) { wf.Status = before.Status })

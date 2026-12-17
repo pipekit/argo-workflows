@@ -7,7 +7,7 @@
 // actor that runs it, both keyed by the step's node ID. argo-agent reads
 // them and never writes the spec. It hands each actor only the tasks
 // dispatched to it, in node ID order, creating each step's
-// WorkflowTaskResult as it hands the step out, and writes the step's
+// WorkflowTaskResult just before it hands the step out, and writes the step's
 // progress and final result there for the executor. A task stays on offer
 // until its result is complete, or until it leaves the task set. argo-agent
 // keeps no state of its own: after a restart it rebuilds the offer from the
@@ -84,8 +84,9 @@ type Config struct {
 	// URLs, from Secrets in the workflow's namespace.
 	KubeClient kubernetes.Interface
 	// SignedURLLifetime is how long an artifact's signed URL stays valid at
-	// most; a task's URLs expire at its deadline plus its grace period if
-	// that is sooner. Zero means config.DefaultActorsSignedURLLifetime.
+	// most; a task's URLs expire at its deadline plus its grace period,
+	// those of its outputs uploadSlack later, if that is sooner. Zero means
+	// config.DefaultActorsSignedURLLifetime.
 	SignedURLLifetime time.Duration
 }
 
@@ -386,7 +387,10 @@ func (s *Server) handOut(ctx context.Context, nodeID string, at wfv1.ActorTask, 
 // with the uid, argo-agent has created. The controller takes a task back by
 // removing it and then looking for its result, so once the result exists a
 // task still there is argo-agent's to hand out. The result of one that is gone
-// is completed, as the controller may have seen it and wait for it. Once the
+// is completed, as the controller may have seen it and wait for it, but with no
+// phase: the step never ran, and the controller has its own reason for ending
+// it. That holds for a result from an earlier hand-out too: an executor that
+// asks for a task runs none, and first writes any result it still has. Once the
 // workflow has completed nothing waits, and the result is left as it is: if it
 // outlives the workflow's other results, a retried step's task is handed out
 // with it.
@@ -404,7 +408,7 @@ func (s *Server) confirmOffer(ctx context.Context, nodeID string, uid types.UID)
 	if ts.Labels[common.LabelKeyCompleted] == "true" {
 		return false, nil
 	}
-	withdrawn := wfv1.NodeResult{Phase: wfv1.NodeFailed, Message: "the step ended before its actor received the task"}
+	withdrawn := wfv1.NodeResult{Message: "the controller took the task back before its actor received it"}
 	if err := s.store.patchResult(ctx, nodeID, uid, withdrawn, true); err != nil && !errors.Is(err, errStale) {
 		return false, fmt.Errorf("failed to complete the result of a task that was taken back: %w", err)
 	}

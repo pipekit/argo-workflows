@@ -21,14 +21,14 @@ import (
 //
 // On stop, terminate or the workflow deadline, when a Pending step times out
 // just as its task is handed out, and when argo-agent's pod fails for good or
-// can't be created, the controller does what it does for
-// pods: it ends the Actor node at once
-// (failNodesWithoutCreatedPodsAfterDeadlineOrShutdown, markTimeoutError),
-// keeping its phase and message, but waits for the task's final outputs.
-// Ending the node removes its actorDispatch entry from the task set, which is
-// the interrupt:
-// argo-agent answers the task's control long-poll with 410, and the executor
-// stops the step within its grace period, and reports. Like a pod's node
+// can't be created, the controller does what it does for pods: it ends the
+// Actor node at once (failNodesWithoutCreatedPodsAfterDeadlineOrShutdown,
+// markTimeoutError, markTaskSetNodesError), keeping its phase and message, but
+// waits for the task's final outputs. Ending the node removes its
+// actorDispatch entry from the task set, which is the interrupt: argo-agent
+// answers the task's control long-poll with 410, and the executor stops the
+// step within its grace period, and reports. With no argo-agent left, neither
+// happens, and the wait ends with the backstop below. Like a pod's node
 // until its wait container reports, a node whose task is out has a
 // TaskResultSynced of false until then (interruptActorNode), so it isn't
 // fulfilled, and the workflow's completion, which deletes the task results,
@@ -49,8 +49,9 @@ import (
 // backstopSlack is ended by the controller, in the kubelet's role: its node
 // fails, and its actor is settled the same way.
 
-// actorTaskHandedOut reports whether argo-agent has handed the actor node's
-// task out: it created the task's result.
+// actorTaskHandedOut reports whether the actor node's task is out, as far as
+// the node records: argo-agent created the task's result, which it does just
+// before it hands the task out.
 func actorTaskHandedOut(node *wfv1.NodeStatus) bool {
 	return node.Type == wfv1.NodeTypeActor && node.ActorTask != nil && node.ActorTask.TaskResultUID != ""
 }
@@ -67,6 +68,9 @@ func (woc *wfOperationCtx) withdrawActorTask(ctx context.Context, node *wfv1.Nod
 	if result := woc.cachedActorResult(node); result != nil || node.ActorTask == nil || actorTaskHandedOut(node) {
 		return result, false
 	}
+	// A later write of the task set in this operation must not offer it again.
+	delete(woc.taskSet, node.ID)
+	delete(woc.actorDispatch, node.ID)
 	gone := map[string]any{node.ID: nil}
 	err := woc.mergePatchTaskSet(ctx, map[string]any{"spec": map[string]any{"tasks": gone, "actorDispatch": gone}})
 	if err == nil || apierr.IsNotFound(err) {
@@ -85,8 +89,8 @@ func (woc *wfOperationCtx) withdrawActorTask(ctx context.Context, node *wfv1.Nod
 
 // interruptActorNode ends the unended actor node with phase and message, as
 // stop, terminate, the workflow deadline, a timeout while Pending or the loss
-// of argo-agent's pod does, and if its task is out leaves the node waiting for the task's final result. It
-// reports whether the task was out, or may be.
+// of argo-agent's pod does, and if its task is out leaves the node waiting for
+// the task's final result. It reports whether the task was out, or may be.
 func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.NodeStatus, phase wfv1.NodePhase, message string) bool {
 	if node.Phase.Completed() {
 		return true
@@ -125,7 +129,7 @@ func actorNodeInterrupted(node *wfv1.NodeStatus) bool {
 }
 
 // checkInterruptedActorNodes finishes the nodes of the interrupted tasks that
-// have not reported in time.
+// have not reported in time, or were never handed out.
 func (woc *wfOperationCtx) checkInterruptedActorNodes(ctx context.Context) {
 	for _, node := range woc.wf.Status.Nodes {
 		if !actorNodeInterrupted(&node) {
@@ -135,7 +139,7 @@ func (woc *wfOperationCtx) checkInterruptedActorNodes(ctx context.Context) {
 			woc.requeueAfter(wait)
 			continue
 		}
-		woc.finishInterruptedActorNode(ctx, node.ID, "its grace period passed without a final result")
+		woc.finishInterruptedActorNode(ctx, node.ID, "its grace period passed without a final result, or its actor never received its task")
 	}
 }
 

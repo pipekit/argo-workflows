@@ -111,6 +111,7 @@ func (s *Source) Next(ctx context.Context) (executor.Task, bool, error) {
 		s.seen = map[string]*taskChannel{}
 	}
 	for ctx.Err() == nil {
+		s.writeUnwritten(ctx)
 		t, err := s.Client.nextTask(ctx, s.pollWait())
 		switch {
 		case err != nil:
@@ -146,12 +147,30 @@ func (s *Source) Next(ctx context.Context) (executor.Task, bool, error) {
 	return executor.Task{}, false, nil
 }
 
+// writeUnwritten tries once more to write the results that couldn't be. It
+// comes before the actor asks for a task: argo-agent may take that to mean that
+// a task the controller has taken back since never reached the actor.
+func (s *Source) writeUnwritten(ctx context.Context) {
+	for nodeID, ch := range s.seen {
+		result, refused := ch.unwrittenResult()
+		if result == nil || refused {
+			continue
+		}
+		logger := logging.RequireLoggerFromContext(ctx).WithField("nodeID", nodeID)
+		if err := ch.WriteResult(ctx, *result); err != nil {
+			logger.WithError(err).Warn(ctx, "Failed to write a task's result again")
+			continue
+		}
+		logger.Info(ctx, "Wrote a task's result that couldn't be written before")
+	}
+}
+
 // offeredAgain handles a task argo-agent offered again after the actor
 // took it: its result is written again if it couldn't be, and the task
 // never runs twice.
 func (s *Source) offeredAgain(ctx context.Context, ch *taskChannel) {
 	logger := logging.RequireLoggerFromContext(ctx)
-	result := ch.unwrittenResult()
+	result, _ := ch.unwrittenResult()
 	if result == nil {
 		logger.Info(ctx, "argo-agent offered a task this actor has already run: not running it again")
 		sleep(ctx, s.retryInterval())

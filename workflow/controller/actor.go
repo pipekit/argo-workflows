@@ -48,9 +48,9 @@ import (
 //  4. The task is offered: the template, as the executor runs it, in
 //     spec.tasks, and its hand-out settings in spec.actorDispatch, both keyed
 //     by node ID. NodeStatus.actorTask records it.
-//  5. argo-agent creates the node's WorkflowTaskResult when it hands the task
-//     out, which makes the node Running, and the executor completes it, which
-//     gives the node its phase.
+//  5. argo-agent creates the node's WorkflowTaskResult just before it hands
+//     the task out, which makes the node Running, and the executor completes
+//     it, which gives the node its phase.
 //  6. While the task is out, the actor is polled for crashes at most every
 //     10s.
 //  7. When the step ends, its own actor (one without a key) is deleted and
@@ -529,6 +529,13 @@ func (woc *wfOperationCtx) executeActor(ctx context.Context, nodeName string, te
 		return node, nil
 	}
 	if node.ActorTask != nil {
+		if !node.Phase.Completed() && actorTaskTakenBack(woc.cachedActorResult(node)) {
+			// The operation that took its task back failed to write the
+			// workflow, and nothing has ended the node in this one. The task
+			// has a complete result, so it can't be offered again.
+			woc.endActorNode(ctx, node, wfv1.NodeFailed, "the step's task was taken back before its actor received it")
+			return woc.wf.GetNodeByName(nodeName)
+		}
 		// Its task is offered again until argo-agent hands it out, in case
 		// the write that offered it failed.
 		if node.Phase == wfv1.NodePending {
@@ -1045,9 +1052,16 @@ func (woc *wfOperationCtx) actorExecutorTemplate(ctx context.Context, tmpl *wfv1
 	return substituteTaskParams(ctx, t, woc.globalParams(), taskName)
 }
 
+// actorTaskTakenBack reports whether argo-agent completed result without a
+// phase, as the controller had taken the task back before argo-agent handed it
+// out (confirmOffer in package actoragent): the step never ran.
+func actorTaskTakenBack(result *wfv1.WorkflowTaskResult) bool {
+	return result != nil && outputsFinalized(result) && result.Phase == ""
+}
+
 // reconcileActorResult applies result to its node if it is an actor node's,
 // and reports whether it was. Only the result whose UID the node's task
-// recorded first applies: argo-agent creates it when it hands the task out,
+// recorded first applies: argo-agent creates it just before it hands the task out,
 // which makes the node Running, and once the executor has written its
 // outputs, the node takes its phase and message. A node failed while its task
 // was out, as by a stop, keeps its phase and message and takes only the
@@ -1063,6 +1077,13 @@ func (woc *wfOperationCtx) reconcileActorResult(ctx context.Context, result *wfv
 		return true
 	}
 	if task.TaskResultUID != "" && task.TaskResultUID != result.UID {
+		return true
+	}
+	if actorTaskTakenBack(result) {
+		// The step never ran. Whatever made the controller take its task back
+		// ends the node, with its own phase and message (interruptActorNode),
+		// or else executeActor does. A node already ended waits no more
+		// (checkInterruptedActorNodes).
 		return true
 	}
 	updated := node.DeepCopy()
@@ -1354,11 +1375,12 @@ func (woc *wfOperationCtx) actorSettling(rec *wfv1.ActorStatus, node *wfv1.NodeS
 // task was interrupted: until the executor reports, or until the backstop,
 // the grace period plus backstopSlack from when the node ended. It is 0
 // otherwise. A node whose task was out, or may have been, when it was
-// interrupted waits for the result (interruptActorNode). One that doesn't wait
-// may have a cached result that isn't complete: argo-agent handed the task out
-// as the node ended. With no result either, nothing is left to stop: the task
-// was never handed out, or the workflow has completed, which deletes the
-// results once no node waits for one.
+// interrupted waits for the result (interruptActorNode). A node that doesn't
+// wait may still have a cached result that isn't complete, if the controller
+// ended it without interrupting it (endActorNode), so its task may still run.
+// With no result either, nothing is left to stop: the task was never handed
+// out, or the workflow has completed, which deletes the results once no node
+// waits for one.
 func (woc *wfOperationCtx) actorGraceLeft(node *wfv1.NodeStatus) time.Duration {
 	if node.ActorTask == nil || node.FinishedAt.IsZero() {
 		return 0
@@ -1368,8 +1390,9 @@ func (woc *wfOperationCtx) actorGraceLeft(node *wfv1.NodeStatus) time.Duration {
 	if result == nil && !waiting {
 		return 0
 	}
-	if result != nil && outputsFinalized(result) && result.Phase.Fulfilled(nil) {
-		// The executor reported the step's end: nothing is left to stop.
+	if result != nil && outputsFinalized(result) {
+		// The executor reported the step's end, or never received the task:
+		// nothing is left to stop.
 		return 0
 	}
 	return time.Until(node.FinishedAt.Add(woc.actorSettings.gracePeriod + woc.actorSettings.backstopSlack))

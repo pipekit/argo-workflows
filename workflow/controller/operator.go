@@ -1061,16 +1061,21 @@ func (woc *wfOperationCtx) checkTaskResultsInProgress(ctx context.Context) bool 
 
 func (woc *wfOperationCtx) deleteTaskResults(ctx context.Context) error {
 	deletePropagationBackground := metav1.DeletePropagationBackground
+	// DeleteCollection does a "list" operation to get the resources to delete, which by default does a strongly consistent read of the most recent version.
+	// This can be slow for Kubernetes versions before 1.34, so we set resourceVersion=0 to relax consistency and tell the k8s API to return any resource version.
+	// It's possible for this to miss some resources, but those should be GC'd when the parent workflow is deleted.
+	resourceVersion := "0"
+	if len(woc.wf.Status.Actors) > 0 {
+		// argo-agent may have created an actor step's result moments ago. If it were missed, it would end the step at once when the workflow is retried.
+		resourceVersion = ""
+	}
 	return woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace).
 		DeleteCollection(
 			ctx,
 			metav1.DeleteOptions{PropagationPolicy: &deletePropagationBackground},
 			metav1.ListOptions{
-				LabelSelector: common.LabelKeyWorkflow + "=" + woc.wf.Name,
-				// DeleteCollection does a "list" operation to get the resources to delete, which by default does a strongly consistent read of the most recent version.
-				// This can be slow for Kubernetes versions before 1.34, so we set resourceVersion=0 to relax consistency and tell the k8s API to return any resource version.
-				// It's possible for this to miss some resources, but those should be GC'd when the parent workflow is deleted.
-				ResourceVersion: "0",
+				LabelSelector:   common.LabelKeyWorkflow + "=" + woc.wf.Name,
+				ResourceVersion: resourceVersion,
 			},
 		)
 }

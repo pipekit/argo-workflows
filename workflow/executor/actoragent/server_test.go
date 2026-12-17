@@ -461,8 +461,8 @@ func TestWithdrawnTaskNotHandedOut(t *testing.T) {
 			result := h.result("wf-1")
 			assert.Equal(t, tc.wantClosed, completed(result))
 			if tc.wantClosed {
-				assert.Equal(t, wfv1.NodeFailed, result.Phase)
-				assert.Equal(t, "the step ended before its actor received the task", result.Message)
+				assert.Empty(t, result.Phase, "the controller has its own reason for ending the step")
+				assert.Equal(t, "the controller took the task back before its actor received it", result.Message)
 			}
 			actions := h.client.Actions()
 			first := func(verb, resource string) int {

@@ -66,12 +66,19 @@ func (c *Client) interrupted(ctx context.Context, nodeID string, wait time.Durat
 // often it is sent.
 var errUnstorable = errors.New("the result can't be stored")
 
+// errRefused is a result refused because its task is over, or another actor's.
+var errRefused = errors.New("the task takes no result")
+
 // writeResult writes the task's final result. It fails with errUnstorable if
-// sending the same result again can't succeed.
+// sending the same result again can't succeed, and with errRefused if it can't
+// unless the task is offered again.
 func (c *Client) writeResult(ctx context.Context, nodeID string, result wfv1.NodeResult) error {
 	status, err := c.do(ctx, http.MethodPut, taskPath(ResultPath, nodeID), 0, ResultRequest{Result: result}, nil)
 	if status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity {
 		return fmt.Errorf("%w: %w", errUnstorable, err)
+	}
+	if status == http.StatusConflict {
+		return fmt.Errorf("%w: %w", errRefused, err)
 	}
 	return err
 }
@@ -199,8 +206,8 @@ func (c *Client) do(ctx context.Context, method, path string, wait time.Duration
 
 // taskChannel is one task's executor.ActorChannel: its result, progress
 // and interruption through argo-agent. It remembers a result it failed to
-// write, so the result can be written again if argo-agent offers the task
-// again rather than the task run twice.
+// write, so the result can be written again, before the actor asks for its next
+// task or if argo-agent offers the task again, rather than the task run twice.
 type taskChannel struct {
 	client      *Client
 	nodeID      string
@@ -211,6 +218,9 @@ type taskChannel struct {
 	// unwritten is the last result WriteResult failed to write, nil once
 	// one is written.
 	unwritten *wfv1.NodeResult
+	// refused is set if argo-agent refused it, so it is written again only if
+	// argo-agent offers the task again.
+	refused bool
 }
 
 var _ executor.ActorChannel = &taskChannel{}
@@ -269,6 +279,7 @@ func (ch *taskChannel) WriteResult(ctx context.Context, result wfv1.NodeResult) 
 	} else {
 		ch.unwritten = nil
 	}
+	ch.refused = errors.Is(err, errRefused)
 	return err
 }
 
@@ -278,11 +289,12 @@ func (ch *taskChannel) Progress(ctx context.Context, progress wfv1.Progress) err
 
 func (ch *taskChannel) Interrupted() <-chan struct{} { return ch.interrupted }
 
-// unwrittenResult is the last result WriteResult failed to write, or nil.
-func (ch *taskChannel) unwrittenResult() *wfv1.NodeResult {
+// unwrittenResult is the last result WriteResult failed to write, or nil, and
+// whether argo-agent refused it.
+func (ch *taskChannel) unwrittenResult() (*wfv1.NodeResult, bool) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	return ch.unwritten
+	return ch.unwritten, ch.refused
 }
 
 // sleep waits for d, or until ctx ends.
