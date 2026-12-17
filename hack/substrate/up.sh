@@ -59,6 +59,9 @@ fi
 # 2. The cluster.
 K3D_CLUSTER_NAME="${SUBSTRATE_CLUSTER}" K3D_CONFIG="${SCRIPT_DIR}/k3d.yaml" "${REPO_ROOT}/hack/tilt/k3d-up.sh"
 kubectl config use-context "${SUBSTRATE_CONTEXT}" >/dev/null
+# k3d advertises the registry it creates, and Tilt would then have the pods pull
+# the images it builds from there, though it imports them into the cluster.
+kubectl -n kube-public delete configmap local-registry-hosting --ignore-not-found
 node="k3d-${SUBSTRATE_CLUSTER}-server-0"
 if ! grep -q '^podcertificaterequests\.' <<< "$(kubectl api-resources --api-group=certificates.k8s.io -o name)" ||
   ! docker exec "${node}" grep -q ' /var/lib/ate ' /proc/mounts; then
