@@ -3,7 +3,9 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -11,18 +13,21 @@ import (
 	"github.com/argoproj/argo-workflows/v4/util/logging"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 
 	"github.com/argoproj/argo-workflows/v4"
 	argoexecex "github.com/argoproj/argo-workflows/v4/cmd/argoexec/executor"
+	"github.com/argoproj/argo-workflows/v4/config"
 	"github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned"
 	executorplugins "github.com/argoproj/argo-workflows/v4/pkg/plugins/executor"
 	"github.com/argoproj/argo-workflows/v4/util/env"
 	"github.com/argoproj/argo-workflows/v4/util/logs"
 	"github.com/argoproj/argo-workflows/v4/workflow/common"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor"
+	"github.com/argoproj/argo-workflows/v4/workflow/executor/actoragent"
 	"github.com/argoproj/argo-workflows/v4/workflow/executor/plugins/rpc"
 	"github.com/argoproj/argo-workflows/v4/workflow/tracing"
 )
@@ -84,8 +89,19 @@ func getPluginAddresses(ctx context.Context) []string {
 	return addresses
 }
 
+// agentActorOptions are `argoexec agent main`'s flags for serving the
+// workflow's actors (package actoragent).
+type agentActorOptions struct {
+	port        int
+	issuerURL   string
+	trustBundle string
+	audience    string
+	urlLifetime time.Duration
+}
+
 func NewAgentMainCommand() *cobra.Command {
-	return &cobra.Command{
+	var actorOpts agentActorOptions
+	command := &cobra.Command{
 		Use: "main",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -95,9 +111,88 @@ func NewAgentMainCommand() *cobra.Command {
 					logging.RequireLoggerFromContext(ctx).WithError(err).Error(ctx, "Failed to shutdown tracing")
 				}
 			}()
-			return ae.Agent(ctx)
+			if actorOpts.port == 0 {
+				return ae.Agent(ctx)
+			}
+			return runAgentServingActors(ctx, ae.Agent, func(ctx context.Context) (func(), error) {
+				return serveActors(ctx, ae, process, actorOpts)
+			})
 		},
 	}
+	command.Flags().IntVar(&actorOpts.port, "actor-port", 0, "port to serve the workflow's actors on; 0 serves none")
+	command.Flags().StringVar(&actorOpts.issuerURL, "actor-issuer-url", "", "URL of the issuer of actor tokens, whose keys are found through its OpenID discovery document")
+	command.Flags().StringVar(&actorOpts.trustBundle, "actor-trust-bundle", "", "PEM bundle that verifies the actor token issuer's TLS certificate; empty for the system's roots")
+	command.Flags().StringVar(&actorOpts.audience, "actor-audience", "", "audience every actor token must have; the controller sets it")
+	command.Flags().DurationVar(&actorOpts.urlLifetime, "actor-signed-url-lifetime", config.DefaultActorsSignedURLLifetime, "longest an actor step's artifact URL stays valid; a step's URLs expire soon after its deadline plus grace period if sooner")
+	return command
+}
+
+// runAgentServingActors runs agent, the HTTP and plugin task agent, while
+// serve serves the workflow's actors.
+//
+// When agent fails, for example because its task set watch did, the
+// listener stops and the error is returned, so the container exits and is
+// restarted. When agent returns because the workflow completed, the
+// listener keeps serving until ctx ends, at SIGTERM: the workflow
+// controller deletes argo-agent only once it has removed the workflow's
+// actors finalizer. A workflow completes once its interrupted actor steps
+// have reported or their grace period is over. The executor of one that still
+// hasn't stopped can reach argo-agent until it is deleted, and is answered 410
+// Gone on its control long poll: that is its interrupt.
+func runAgentServingActors(ctx context.Context, agent func(context.Context) error, serve func(context.Context) (stop func(), err error)) error {
+	stop, err := serve(ctx)
+	if err != nil {
+		return err
+	}
+	defer stop()
+	err = agent(ctx)
+	if err == nil {
+		logger := logging.RequireLoggerFromContext(ctx)
+		logger.Info(ctx, "Serving actors until argo-agent is deleted, once the workflow's actors finalizer is removed")
+		<-ctx.Done()
+	}
+	return err
+}
+
+// serveActors starts serving the workflow's actors until ctx ends or stop is
+// called, which waits for the listener to stop.
+func serveActors(ctx context.Context, ae *executor.AgentExecutor, process *executor.Process, opts agentActorOptions) (stop func(), err error) {
+	logger := logging.RequireLoggerFromContext(ctx)
+	workflowUID := os.Getenv(common.EnvVarWorkflowUID)
+	if opts.audience == "" {
+		return nil, errors.New("--actor-audience is required to serve actors")
+	}
+	audience := opts.audience
+	namespace, _, err := clientConfig.Namespace()
+	if err != nil {
+		return nil, err
+	}
+	server, err := actoragent.New(actoragent.Config{
+		Namespace:    namespace,
+		WorkflowName: ae.WorkflowName,
+		WorkflowUID:  types.UID(workflowUID),
+		InstanceID:   os.Getenv(common.EnvVarInstanceID),
+		IssuerURL:    opts.issuerURL,
+		TrustBundle:  opts.trustBundle,
+		Audience:     audience,
+		Client:       ae.WorkflowInterface,
+		// The agent's own client: it runs as the workflow's service
+		// account, which reads the artifact repository's Secrets.
+		KubeClient:        process.ClientSet,
+		SignedURLLifetime: opts.urlLifetime,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cannot serve actors: %w", err)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", fmt.Sprintf(":%d", opts.port))
+	if err != nil {
+		return nil, fmt.Errorf("cannot serve actors: %w", err)
+	}
+	return goUntilStopped(ctx, func(ctx context.Context) {
+		if err := server.Serve(ctx, listener); err != nil {
+			logger.WithError(err).Error(ctx, "Stopped serving actors")
+		}
+	}), nil
 }
 
 func initAgentExecutor(ctx context.Context) (*executor.AgentExecutor, *executor.Process) {

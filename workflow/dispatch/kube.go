@@ -111,7 +111,8 @@ func (s kubeStore) deleteResult(ctx context.Context, namespace, name string, uid
 	return deleteErr(s.client.ArgoprojV1alpha1().WorkflowTaskResults(namespace).Delete(ctx, name, uidPrecondition(uid)))
 }
 
-type jsonPatchOp struct {
+// JSONPatchOp is one operation of a JSON patch.
+type JSONPatchOp struct {
 	Op    string `json:"op"`
 	Path  string `json:"path"`
 	Value any    `json:"value"`
@@ -119,32 +120,33 @@ type jsonPatchOp struct {
 
 var jsonPointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
 
-func labelPath(key string) string {
+// LabelPath is the JSON patch path of the label key.
+func LabelPath(key string) string {
 	return "/metadata/labels/" + jsonPointerEscaper.Replace(key)
 }
 
 // jsonPatch is the patch as JSON patch operations: tests first, so the API
 // server applies nothing unless they all pass.
 func (p resultPatch) jsonPatch() ([]byte, error) {
-	var ops []jsonPatchOp
+	var ops []JSONPatchOp
 	if p.workerPodUID != "" {
-		ops = append(ops, jsonPatchOp{Op: "test", Path: labelPath(common.LabelKeyWorkerPodUID), Value: string(p.workerPodUID)})
+		ops = append(ops, JSONPatchOp{Op: "test", Path: LabelPath(common.LabelKeyWorkerPodUID), Value: string(p.workerPodUID)})
 	}
-	ops = append(ops, jsonPatchOp{Op: "test", Path: "/metadata/uid", Value: string(p.uid)})
+	ops = append(ops, JSONPatchOp{Op: "test", Path: "/metadata/uid", Value: string(p.uid)})
 	for _, key := range slices.Sorted(maps.Keys(p.labels)) {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: labelPath(key), Value: p.labels[key]})
+		ops = append(ops, JSONPatchOp{Op: "add", Path: LabelPath(key), Value: p.labels[key]})
 	}
 	if p.phase != nil {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: "/phase", Value: *p.phase})
+		ops = append(ops, JSONPatchOp{Op: "add", Path: "/phase", Value: *p.phase})
 	}
 	if p.message != nil {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: "/message", Value: *p.message})
+		ops = append(ops, JSONPatchOp{Op: "add", Path: "/message", Value: *p.message})
 	}
 	if p.outputs != nil {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: "/outputs", Value: p.outputs})
+		ops = append(ops, JSONPatchOp{Op: "add", Path: "/outputs", Value: p.outputs})
 	}
 	if p.progress != nil {
-		ops = append(ops, jsonPatchOp{Op: "add", Path: "/progress", Value: *p.progress})
+		ops = append(ops, JSONPatchOp{Op: "add", Path: "/progress", Value: *p.progress})
 	}
 	return json.Marshal(ops)
 }

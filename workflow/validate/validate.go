@@ -51,6 +51,11 @@ type Opts struct {
 	// Submit indicates that the current operation is a workflow submission. This will impose
 	// more stringent requirements (e.g. require input values for all spec arguments)
 	Submit bool
+
+	// ActorRuntime describes the workflow controller's actor runtime, for the
+	// actor template checks that depend on its configuration. nil means it is
+	// not known, as in offline lint, and those checks are skipped.
+	ActorRuntime *ActorRuntimeInfo
 }
 
 // templateValidationCtx is the context for validating a workflow spec
@@ -72,6 +77,10 @@ type templateValidationCtx struct {
 	// first needed.
 	workflowSpecLayers []*wfv1.WorkflowSpec
 	mergedWorkflowSpec *wfv1.WorkflowSpec
+
+	// What the workflow-wide actor checks need to know about the templates
+	// the workflow runs (see recordTemplate).
+	hasActorTemplate bool
 }
 
 func newTemplateValidationCtx(wf *wfv1.Workflow, opts Opts) *templateValidationCtx {
@@ -364,23 +373,25 @@ func Workflow(ctx context.Context, wftmplGetter templateresolution.WorkflowTempl
 
 	// Check if all templates can be resolved.
 	// If the Workflow is using a WorkflowTemplateRef, then the templates of the referred WorkflowTemplate will be validated.
+	submittedSpecs := []*wfv1.WorkflowSpec{&wf.Spec}
 	if hasWorkflowTemplateRef {
+		submittedSpecs = append(submittedSpecs, wfSpecHolder.GetWorkflowSpec())
 		for _, template := range wfSpecHolder.GetWorkflowSpec().Templates {
 			_, err := tctx.validateTemplateHolder(ctx, &wfv1.WorkflowStep{TemplateRef: wf.Spec.WorkflowTemplateRef.ToTemplateRef(template.Name)}, tmplCtx, &FakeArguments{}, opts.WorkflowTemplateValidation)
 			if err != nil {
 				return errors.Errorf(errors.CodeBadRequest, "templates.%s %s", template.Name, err.Error())
 			}
 		}
-		return nil
-	}
-	// If the templates are inlined in Workflow, then the inlined templates will be validated.
-	for _, template := range wf.Spec.Templates {
-		_, err := tctx.validateTemplateHolder(ctx, &wfv1.WorkflowStep{Template: template.Name}, tmplCtx, &FakeArguments{}, opts.WorkflowTemplateValidation)
-		if err != nil {
-			return errors.Errorf(errors.CodeBadRequest, "templates.%s %s", template.Name, err.Error())
+	} else {
+		// If the templates are inlined in Workflow, then the inlined templates will be validated.
+		for _, template := range wf.Spec.Templates {
+			_, err := tctx.validateTemplateHolder(ctx, &wfv1.WorkflowStep{Template: template.Name}, tmplCtx, &FakeArguments{}, opts.WorkflowTemplateValidation)
+			if err != nil {
+				return errors.Errorf(errors.CodeBadRequest, "templates.%s %s", template.Name, err.Error())
+			}
 		}
 	}
-	return nil
+	return tctx.validateActorSteps(submittedSpecs)
 }
 
 // construct a Set of unique keys
@@ -505,6 +516,12 @@ func (tctx *templateValidationCtx) validateTemplate(ctx context.Context, tmpl *w
 	if err := validateTemplateType(tmpl); err != nil {
 		return err
 	}
+	tctx.recordTemplate(tmpl)
+	if tmpl.Actor != nil {
+		if err := tctx.validateActorTemplate(tmpl); err != nil {
+			return err
+		}
+	}
 
 	if tmpl.PodResources != nil {
 		switch tmpl.GetType() {
@@ -566,7 +583,8 @@ func (tctx *templateValidationCtx) validateTemplate(ctx context.Context, tmpl *w
 
 	// Claims are attached to the pod a template runs, so a template that never
 	// creates one has nowhere to put them: Steps, DAG and Suspend orchestrate
-	// other templates, and HTTP and Plugin run on the shared agent pod.
+	// other templates, HTTP and Plugin run on the shared agent pod, and Actor
+	// runs in an actor.
 	//
 	// Which kind a template is can itself be written as a parameter, so this is
 	// asked of the substituted template rather than the one as written.
@@ -746,7 +764,7 @@ func validatePodResources(errPrefix string, r *apiv1.ResourceRequirements) error
 // validateTemplateType validates that only one template type is defined
 func validateTemplateType(tmpl *wfv1.Template) error {
 	numTypes := 0
-	for _, tmplType := range []any{tmpl.Container, tmpl.ContainerSet, tmpl.Steps, tmpl.Script, tmpl.Resource, tmpl.DAG, tmpl.Suspend, tmpl.Data, tmpl.HTTP, tmpl.Plugin} {
+	for _, tmplType := range []any{tmpl.Container, tmpl.ContainerSet, tmpl.Steps, tmpl.Script, tmpl.Resource, tmpl.DAG, tmpl.Suspend, tmpl.Data, tmpl.HTTP, tmpl.Plugin, tmpl.Actor} {
 		if !reflect.ValueOf(tmplType).IsNil() {
 			numTypes++
 		}
@@ -1164,6 +1182,9 @@ func (tctx *templateValidationCtx) validateSteps(ctx context.Context, scope map[
 				return errors.Errorf(errors.CodeBadRequest, "templates.%s.steps[%d].%s %s", tmpl.Name, i, step.Name, err.Error())
 			}
 		}
+		if err := checkStepActorKeys(tmpl.Name, stepGroup.Steps, resolvedTemplates); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1317,7 +1338,7 @@ func validateOutputs(scope map[string]any, globalParams map[string]string, tmpl 
 		if param.ValueFrom != nil {
 			tmplType := tmpl.GetType()
 			switch tmplType {
-			case wfv1.TemplateTypeContainer, wfv1.TemplateTypeContainerSet, wfv1.TemplateTypeScript:
+			case wfv1.TemplateTypeContainer, wfv1.TemplateTypeContainerSet, wfv1.TemplateTypeScript, wfv1.TemplateTypeActor:
 				if param.ValueFrom.Path == "" {
 					return errors.Errorf(errors.CodeBadRequest, "%s.path must be specified for %s templates", paramRef, tmplType)
 				}
@@ -1543,6 +1564,9 @@ func (tctx *templateValidationCtx) validateDAG(ctx context.Context, scope map[st
 		return errors.Errorf(errors.CodeBadRequest, "templates.%s.targets %s", tmpl.Name, err.Error())
 	}
 	if err = validateDAGTargets(tmpl, dagValidationCtx.tasks); err != nil {
+		return err
+	}
+	if err = checkDAGActorKeys(ctx, tmpl, dagValidationCtx, resolvedTemplates); err != nil {
 		return err
 	}
 

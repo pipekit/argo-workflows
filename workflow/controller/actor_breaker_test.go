@@ -1,0 +1,219 @@
+package controller
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	testingclock "k8s.io/utils/clock/testing"
+
+	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors"
+	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
+	"github.com/argoproj/argo-workflows/v4/workflow/common"
+)
+
+// useClock makes the controller's actor breaker use clock.
+func (h *actorHarness) useClock(clock *testingclock.FakeClock) {
+	h.controller.actorRuntime.mu.Lock()
+	defer h.controller.actorRuntime.mu.Unlock()
+	h.controller.actorRuntime.now = clock.Now
+}
+
+// openBreaker opens the runtime's breaker as an unavailable answer at now
+// would.
+func (h *actorHarness) openBreaker(now time.Time) {
+	h.controller.actorRuntime.breaker.Record(false, unavailableErr(), now)
+}
+
+func unavailableErr() error {
+	return actors.Unavailable(errors.New("rpc error: code = DeadlineExceeded desc = no answer from Agent Substrate within 10s"))
+}
+
+// runtimeCalls counts the runtime calls other than Agent, which makes no
+// call to Agent Substrate.
+func runtimeCalls(rt *fake.Runtime) int {
+	n := 0
+	for _, c := range rt.Calls() {
+		if c.Op != fake.OpAgent {
+			n++
+		}
+	}
+	return n
+}
+
+// ownSteps is a workflow of n parallel steps, a0 to a<n-1>, each in its own
+// actor, beside a pod step named pod.
+func ownSteps(n int) string {
+	var tasks strings.Builder
+	for i := range n {
+		fmt.Fprintf(&tasks, "      - {name: a%d, template: own}\n", i)
+	}
+	return actorWorkflow(`
+  - name: main
+    dag:
+      tasks:
+      - {name: pod, template: pod}
+` + tasks.String() + `
+  - name: pod
+    container:
+      image: argoproj/argosay:v2
+  - name: own
+    actor:
+      image: ` + actorImage + `
+      command: [true]
+`)
+}
+
+// pollHourly keeps crash polls out of the counts.
+func pollHourly(_ *fake.Runtime, s *ActorSettings) { s.crashPollInterval = time.Hour }
+
+// readyForStarts reconciles until argo-agent is created, and makes it ready,
+// so the next operation starts the actors.
+func (h *actorHarness) readyForStarts() {
+	h.t.Helper()
+	for range 3 {
+		h.reconcile()
+		if _, err := h.controller.kubeclientset.CoreV1().Pods(h.wf.Namespace).Get(h.ctx(), h.woc.getAgentPodName(), metav1.GetOptions{}); err == nil {
+			h.readyAgent()
+			return
+		}
+	}
+	require.FailNow(h.t, "argo-agent not created")
+}
+
+// pendingWith lists the actor steps a0 to a<n-1> that are Pending with a
+// message containing text.
+func (h *actorHarness) pendingWith(n int, text string) []string {
+	h.t.Helper()
+	var names []string
+	for i := range n {
+		node := h.node(fmt.Sprintf("a%d", i))
+		if node.Phase == wfv1.NodePending && strings.Contains(node.Message, text) {
+			names = append(names, node.DisplayName)
+		}
+	}
+	return names
+}
+
+// A timeout opens the breaker: until its window ends the actor pool makes no
+// call, the actor steps stay Pending saying why, and pod steps run as usual.
+// Then one call goes through as a probe, and its answer closes the breaker.
+func TestActorBreaker(t *testing.T) {
+	const steps = 5
+	h := newActorHarness(t, ownSteps(steps), pollHourly)
+	clock := testingclock.NewFakeClock(time.Now())
+	h.useClock(clock)
+	h.readyForStarts()
+
+	unavailable := make([]error, steps)
+	for i := range unavailable {
+		unavailable[i] = unavailableErr()
+	}
+	h.rt.FailNext(fake.OpStart, unavailable...)
+	before := runtimeCalls(h.rt)
+	h.reconcile()
+	assert.Equal(t, steps, runtimeCalls(h.rt)-before, "the starts were out together when the first timed out")
+	assert.Len(t, h.pendingWith(steps, "rpc error: code = DeadlineExceeded"), steps)
+
+	clock.Step(29 * time.Second)
+	before = runtimeCalls(h.rt)
+	h.reconcile()
+	assert.Equal(t, before, runtimeCalls(h.rt), "no call while the breaker is open")
+	assert.Len(t, h.pendingWith(steps, "not calling the actor runtime for now: a recent call found it unavailable (rpc error: code = DeadlineExceeded"), steps)
+
+	// Only the pod step's pod: argo-agent's keeps running.
+	setPodPhases(h.ctx(), h.woc, func(node *wfv1.NodeStatus) apiv1.PodPhase {
+		if node.Type == wfv1.NodeTypePod {
+			return apiv1.PodSucceeded
+		}
+		return ""
+	})
+	h.reconcile()
+	assert.Equal(t, wfv1.NodeSucceeded, h.node("pod").Phase, "the pod step runs as usual")
+
+	clock.Step(2 * time.Second)
+	before = runtimeCalls(h.rt)
+	h.reconcile()
+	assert.Equal(t, 1, runtimeCalls(h.rt)-before, "one probe")
+	assert.Len(t, h.pendingWith(steps, "the actor is starting"), steps-1, "the rest, held back while the probe was out, are asked for once it closes the breaker")
+	h.reconcile()
+	for i := range steps {
+		assert.NotNil(t, h.node(fmt.Sprintf("a%d", i)).ActorTask, "a%d: the probe closes the breaker, and the rest follow", i)
+	}
+}
+
+// A probe that finds the runtime still unavailable opens the breaker again,
+// for twice as long.
+func TestActorBreakerProbeFails(t *testing.T) {
+	h := newActorHarness(t, ownSteps(1), pollHourly)
+	clock := testingclock.NewFakeClock(time.Now())
+	h.useClock(clock)
+	h.readyForStarts()
+	h.openBreaker(clock.Now())
+
+	clock.Step(30 * time.Second)
+	h.rt.FailNext(fake.OpStart, unavailableErr())
+	before := runtimeCalls(h.rt)
+	h.reconcile()
+	assert.Equal(t, 1, runtimeCalls(h.rt)-before, "the probe")
+
+	clock.Step(59 * time.Second)
+	h.reconcile()
+	assert.Equal(t, before+1, runtimeCalls(h.rt), "the window doubled")
+
+	clock.Step(time.Second)
+	h.reconcile()
+	assert.NotNil(t, h.node("a0").ActorTask)
+}
+
+// A workflow without actor steps makes no runtime call and runs while the
+// breaker is open.
+func TestActorBreakerPodOnlyWorkflow(t *testing.T) {
+	h := newActorHarness(t, actorWorkflow(`
+  - name: main
+    steps:
+    - - name: pod
+        template: pod
+  - name: pod
+    container:
+      image: argoproj/argosay:v2
+`))
+	clock := testingclock.NewFakeClock(time.Now())
+	h.useClock(clock)
+	h.openBreaker(clock.Now())
+	h.reconcile()
+	makePodsPhase(h.ctx(), h.woc, apiv1.PodSucceeded)
+	h.reconcile()
+	assert.Equal(t, wfv1.NodeSucceeded, h.node("pod").Phase)
+	assert.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
+	assert.Empty(t, h.rt.Calls())
+}
+
+// While the breaker is open, a completed workflow keeps its actors
+// finalizer and its actors, and they are deleted once it closes.
+func TestActorBreakerDefersCleanup(t *testing.T) {
+	h := newActorHarness(t, keyedSteps)
+	clock := testingclock.NewFakeClock(time.Now())
+	h.useClock(clock)
+	h.runStep("create")
+	h.endLastStep()
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
+
+	h.openBreaker(clock.Now())
+	h.reconcile()
+	assert.Contains(t, h.stored().Finalizers, common.FinalizerActors, "the finalizer stays while the actors can't be deleted")
+	assert.Zero(t, countCalls(h.rt, fake.OpDelete))
+	assert.Len(t, h.rt.Actors("default"), 1)
+
+	clock.Step(30 * time.Second)
+	h.reconcile()
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+	assert.Empty(t, h.rt.Actors("default"))
+}

@@ -112,7 +112,9 @@ func (woc *wfOperationCtx) resolveTimeoutWithRetries(ctx context.Context, tmpl *
 	return common.SubstituteParams(ctx, tmpl.DeepCopy(), allParams, nil)
 }
 
-// markTimeoutError marks a node as failed/error due to timeout and returns the error
+// markTimeoutError marks a node as failed/error due to timeout and returns the
+// error, or nil for an actor node whose task turns out to be out: it waits for
+// the task's final result, or has it.
 func (woc *wfOperationCtx) markTimeoutError(ctx context.Context, processedTmpl *wfv1.Template, node *wfv1.NodeStatus, nodeName string, err error) error {
 	woc.log.WithField("template", processedTmpl.Name).Warn(ctx, "Template exceeded its deadline")
 	if node != nil && node.Type == wfv1.NodeTypePod {
@@ -125,6 +127,9 @@ func (woc *wfOperationCtx) markTimeoutError(ctx context.Context, processedTmpl *
 	phase := wfv1.NodeFailed
 	if node != nil {
 		phase = timedOutPhase(node)
+		if node.Type == wfv1.NodeTypeActor && woc.interruptActorNode(ctx, node, phase, err.Error()) {
+			return nil
+		}
 	}
 	_ = woc.markNodePhase(ctx, nodeName, phase, err.Error())
 	return err
@@ -349,13 +354,26 @@ func (woc *wfOperationCtx) handleRetries(ctx context.Context, node *wfv1.NodeSta
 	duration := "0"
 	message := ""
 
-	if lastChildNode != nil {
-		if lastChildNode.Outputs != nil && lastChildNode.Outputs.ExitCode != nil {
-			exitCode = *lastChildNode.Outputs.ExitCode
+	lastRetryNode := lastChildNode
+	if processedTmpl.Actor != nil && node != nil && lastChildNode != nil && node.ID == lastChildNode.ID {
+		// An actor attempt takes several operations to start its actor, and
+		// its task's template is made by the last of them, so the attempt is
+		// often the last child itself: its lastRetry is the attempt before.
+		lastRetryNode = nil
+		if len(childNodeIDs) > 1 {
+			lastRetryNode, err = woc.wf.Status.Nodes.Get(childNodeIDs[len(childNodeIDs)-2])
+			if err != nil {
+				return node, err
+			}
 		}
-		status = string(lastChildNode.Phase)
-		duration = fmt.Sprint(lastChildNode.GetDuration().Seconds())
-		message = lastChildNode.Message
+	}
+	if lastRetryNode != nil {
+		if lastRetryNode.Outputs != nil && lastRetryNode.Outputs.ExitCode != nil {
+			exitCode = *lastRetryNode.Outputs.ExitCode
+		}
+		status = string(lastRetryNode.Phase)
+		duration = fmt.Sprint(lastRetryNode.GetDuration().Seconds())
+		message = lastRetryNode.Message
 	}
 
 	localParams[varkeys.RetriesLastExitCode.Template()] = exitCode

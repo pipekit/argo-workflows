@@ -2,11 +2,15 @@ package http
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/argoproj/argo-workflows/v4/errors"
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
@@ -35,14 +39,14 @@ func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv
 		url = inputArtifact.Artifactory.URL
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return http.Response{}, err
+			return http.Response{}, redactErr(err)
 		}
 		req.SetBasicAuth(h.Username, h.Password)
 	case inputArtifact.Artifactory == nil && inputArtifact.HTTP != nil:
 		url = inputArtifact.HTTP.URL
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return http.Response{}, err
+			return http.Response{}, redactErr(err)
 		}
 		for _, h := range inputArtifact.HTTP.Headers {
 			req.Header.Add(h.Name, h.Value)
@@ -59,7 +63,7 @@ func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv
 	// `OpenStream()`. On failure we close it here.
 	res, err := h.Client.Do(req)
 	if err != nil {
-		return http.Response{}, err
+		return http.Response{}, redactErr(err)
 	}
 	if res.StatusCode == http.StatusNotFound {
 		_ = res.Body.Close()
@@ -67,7 +71,7 @@ func (h *ArtifactDriver) retrieveContent(ctx context.Context, inputArtifact *wfv
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		_ = res.Body.Close()
-		return http.Response{}, errors.InternalErrorf("loading content from %s failed with reason: %s", url, res.Status)
+		return http.Response{}, errors.InternalErrorf("loading content from %s failed with reason: %s", redact(url), res.Status)
 	}
 	return *res, nil
 }
@@ -109,7 +113,7 @@ func (h *ArtifactDriver) buildPutRequest(ctx context.Context, body io.Reader, ou
 		url := outputArtifact.Artifactory.URL
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
 		if err != nil {
-			return nil, "", err
+			return nil, "", redactErr(err)
 		}
 		req.SetBasicAuth(h.Username, h.Password)
 		return req, url, nil
@@ -117,7 +121,7 @@ func (h *ArtifactDriver) buildPutRequest(ctx context.Context, body io.Reader, ou
 		url := outputArtifact.HTTP.URL
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
 		if err != nil {
-			return nil, "", err
+			return nil, "", redactErr(err)
 		}
 		for _, header := range outputArtifact.HTTP.Headers {
 			req.Header.Add(header.Name, header.Value)
@@ -137,13 +141,13 @@ func (h *ArtifactDriver) buildPutRequest(ctx context.Context, body io.Reader, ou
 func (h *ArtifactDriver) doPutRequest(req *http.Request, url, what string) (int, error) {
 	res, err := h.Client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, redactErr(err)
 	}
 	defer func() {
 		_ = res.Body.Close()
 	}()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return res.StatusCode, errors.InternalErrorf("%s to %s failed with reason: %s", what, url, res.Status)
+		return res.StatusCode, errors.InternalErrorf("%s to %s failed with reason: %s", what, redact(url), res.Status)
 	}
 	return res.StatusCode, nil
 }
@@ -244,4 +248,47 @@ func (h *ArtifactDriver) ListObjects(ctx context.Context, artifact *wfv1.Artifac
 
 func (h *ArtifactDriver) IsDirectory(ctx context.Context, artifact *wfv1.Artifact) (bool, error) {
 	return false, errors.New(errors.CodeNotImplemented, "IsDirectory currently unimplemented for http")
+}
+
+// signatureParams are the query parameters that make a URL a pre-signed
+// one: S3's, GCS's and Azure's.
+var signatureParams = []string{"X-Amz-Signature", "X-Goog-Signature", "sig"}
+
+// redact drops the query of a pre-signed URL, which grants access to the
+// object until it expires, so it can go in an error message, a log or a
+// node's message. Other URLs are left as they are, unless they can't be
+// parsed, so could be signed: those lose their query too.
+func redact(rawURL string) string {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		base, _, _ := strings.Cut(rawURL, "?")
+		if holdsSignature(base) {
+			return "a signed URL"
+		}
+		return base
+	}
+	q, err := neturl.ParseQuery(u.RawQuery)
+	if err != nil || slices.ContainsFunc(signatureParams, q.Has) {
+		u.RawQuery = ""
+		return u.String()
+	}
+	return rawURL
+}
+
+// holdsSignature reports whether text that isn't a URL holds a signature.
+func holdsSignature(text string) bool {
+	return slices.ContainsFunc(signatureParams, func(param string) bool { return strings.Contains(text, param+"=") })
+}
+
+// redactErr redacts the URL in an error from building or doing a request,
+// which net/http puts in its message.
+func redactErr(err error) error {
+	if urlErr, ok := stderrors.AsType[*neturl.Error](err); ok {
+		urlErr.URL = redact(urlErr.URL)
+		// The cause can quote a URL too: a redirect's that can't be parsed.
+		if holdsSignature(urlErr.Err.Error()) {
+			urlErr.Err = stderrors.New("a signed URL can't be parsed")
+		}
+	}
+	return err
 }

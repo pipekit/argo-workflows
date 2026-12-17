@@ -89,6 +89,36 @@ ownership management and SELinux relabeling.
 
 
 
+### <span id="actor-template"></span> ActorTemplate
+
+
+> ActorTemplate runs a command in an Agent Substrate actor instead of a pod.
+An actor keeps its memory, files and processes from one step to the next.
+Actor templates are available only when the workflow controller is configured with Agent Substrate (`actors.substrate` in workflow-controller-configmap); otherwise the controller fails a workflow with one, which lint and the Argo Server may have accepted.
+Beta: may change in incompatible ways in future minor releases.
+See https://argo-workflows.readthedocs.io/en/latest/actor-template/
+  
+
+
+
+
+
+**Properties**
+
+| Name | Type | Go type | Required | Default | Description | Example |
+|------|------|---------|:--------:| ------- |-------------|---------|
+| args | []string| `[]string` |  | | Args are the command's arguments, as for a container. </br>*Optional.*|  |
+| command | []string| `[]string` |  | | Command is the command to run.</br>Nothing looks up an image's entrypoint. |  |
+| env | [][EnvVar](#env-var)| `[]*EnvVar` |  | | Env are the environment variables of the command.</br>Only literal values are allowed. </br>*Optional.*|  |
+| forkFrom | string| `string` |  | | ForkFrom starts this step's actor as a copy of the actor of that key.</br>With Key, the copy becomes that key's actor, or that key's actor is reused if it exists.</br>Without Key, the copy is a one-off actor.</br>The step fails if no step has created the actor to copy. </br>*Optional.*|  |
+| image | string| `string` |  | | Image is the image the actor is created from, pinned by digest, as in `name@sha256:<digest>`.</br>If the step reuses an existing actor, it must be the image that actor was created from.</br>It is required when the step has neither Key nor ForkFrom, and can't be set with ForkFrom. </br>*Optional.*|  |
+| key | string| `string` |  | | Key names the workflow's actor this step runs in.</br>Each workflow has its own keys.</br>With Image or ForkFrom, the step creates the actor if it does not exist and reuses it if it does.</br>Without them, the step reuses the actor, and fails if no step has created it.</br>An actor that a step has run in is not created again if it goes missing: the step then fails.</br>Without Key, the step runs in a one-off actor, deleted when the step finishes. </br>*Optional.*|  |
+| resources | [ResourceRequirements](#resource-requirements)| `ResourceRequirements` |  | |  |  |
+| source | string| `string` |  | | Source is a script, saved to a file whose path is the command's last argument, as for a script template. </br>*Optional.*|  |
+| workingDir | string| `string` |  | | WorkingDir is the command's working directory, as for a container. </br>*Optional.*|  |
+
+
+
 ### <span id="affinity"></span> Affinity
 
 
@@ -4220,6 +4250,7 @@ of the first container processes are calculated.
 | Name | Type | Go type | Required | Default | Description | Example |
 |------|------|---------|:--------:| ------- |-------------|---------|
 | activeDeadlineSeconds | [IntOrString](#int-or-string)| `IntOrString` |  | |  |  |
+| actor | [ActorTemplate](#actor-template)| `ActorTemplate` |  | |  |  |
 | affinity | [Affinity](#affinity)| `Affinity` |  | |  |  |
 | annotations | map of string| `map[string]string` |  | | Annotations is a list of annotations to add to the template at runtime |  |
 | archiveLocation | [ArtifactLocation](#artifact-location)| `ArtifactLocation` |  | |  |  |
@@ -4249,7 +4280,7 @@ of the first container processes are calculated.
 | pool | [Pool](#pool)| `Pool` |  | |  |  |
 | priorityClassName | string| `string` |  | | PriorityClassName to apply to workflow pods. |  |
 | resource | [ResourceTemplate](#resource-template)| `ResourceTemplate` |  | |  |  |
-| resourceClaims | [][PodResourceClaim](#pod-resource-claim)| `[]*PodResourceClaim` |  | | ResourceClaims defines the ResourceClaims that must be allocated and reserved before this template's pod is allowed to start.</br>Each entry names either an existing ResourceClaim or a ResourceClaimTemplate in the workflow's namespace, and containers ask for one by name through resources.claims.</br>Replaces the workflow-level resourceClaims as a whole rather than merging with it.</br>Not supported for a template that creates no pod: Steps, DAG and Suspend, which orchestrate other templates, and HTTP and Plugin, which run on the shared agent pod.</br>A template reached through a templateRef keeps its own claims, and falls back to those of the workflow calling it rather than to the spec-level claims of the WorkflowTemplate it was defined in.</br>Requires the DynamicResourceAllocation feature gate to be enabled on the cluster. </br>*Optional.*|  |
+| resourceClaims | [][PodResourceClaim](#pod-resource-claim)| `[]*PodResourceClaim` |  | | ResourceClaims defines the ResourceClaims that must be allocated and reserved before this template's pod is allowed to start.</br>Each entry names either an existing ResourceClaim or a ResourceClaimTemplate in the workflow's namespace, and containers ask for one by name through resources.claims.</br>Replaces the workflow-level resourceClaims as a whole rather than merging with it.</br>Not supported for a template that creates no pod: Steps, DAG and Suspend, which orchestrate other templates, HTTP and Plugin, which run on the shared agent pod, and Actor, which runs in an actor.</br>A template reached through a templateRef keeps its own claims, and falls back to those of the workflow calling it rather than to the spec-level claims of the WorkflowTemplate it was defined in.</br>Requires the DynamicResourceAllocation feature gate to be enabled on the cluster. </br>*Optional.*|  |
 | retryStrategy | [RetryStrategy](#retry-strategy)| `RetryStrategy` |  | |  |  |
 | schedulerName | string| `string` |  | | If specified, the pod will be dispatched by specified scheduler.</br>Or it will be dispatched by workflow scope scheduler if specified.</br>If neither specified, the pod will be dispatched by default scheduler. </br>*Optional.*|  |
 | script | [ScriptTemplate](#script-template)| `ScriptTemplate` |  | |  |  |

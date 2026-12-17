@@ -567,9 +567,10 @@ data:
   workflowRestrictions: |
     templateReferencing: Strict
   
-  # disableAgentPodCreation disables the creation of agent pods for HTTP and Plugin templates. 
+  # disableAgentPodCreation disables the creation of agent pods for HTTP, Plugin and Actor templates. 
   # This is useful when external agents are responsible for executing these templates and the controller should not create agent pods. 
   # Note: when this is set to true, HTTP templates will not be reconciled and the controller will not attempt to create agent pods for them.
+  # Actor templates need the agent pod the controller creates, so their steps fail while this is true.
   # Defaults to false
   disableAgentPodCreation: "false"
 
@@ -586,3 +587,76 @@ data:
     terminationGracePeriodSeconds: 30
     # How long before the end of the grace period a stopping worker stops its running task, so it can hand the task back. At least 3, and less than terminationGracePeriodSeconds.
     releaseReserveSeconds: 10
+
+  # actors runs the steps of actor templates in Agent Substrate actors instead of pods. Beta, off by default:
+  # actor templates are available only while actors.substrate is set. The workflow controller applies a change
+  # without a restart. See docs/actor-template.md. >= v4.2
+  actors: |
+    substrate:
+      # Agent Substrate's control API, the CA file of its TLS certificate, and a projected ServiceAccount token
+      # with audience api.ate-system.svc.
+      address: api.ate-system.svc:443
+      caFile: /var/run/ate/trust-bundle.pem
+      tokenFile: /var/run/secrets/ate/token
+      # How long to wait for Agent Substrate to answer a call before retrying with backoff. A call that
+      # resumes an actor may take up to 40s, and one that waits for a snapshot to be stored up to 10m.
+      callTimeout: 10s
+      # The issuer of the actor tokens argo-agent verifies, and the ClusterTrustBundle signer of its CA.
+      issuer:
+        url: https://idp.ate-system.svc
+        trustBundle:
+          signerName: servicedns.podcert.ate.dev/identity
+      # The argoexec image mounted into every actor, pinned by digest. Default: the controller's
+      # executor image (--executor-image), which must then be pinned by digest.
+      executorImage: quay.io/argoproj/argoexec:v4.2.0@sha256:<digest>
+      # The cluster's DNS domain.
+      clusterDomain: cluster.local
+      # The namespaces whose workflows may run actor steps, and the atespace each maps to. "*" maps every
+      # namespace not listed, and {{namespace}} is replaced by the namespace's name.
+      # Default: "*": "{{namespace}}", every namespace in the atespace of the same name.
+      atespaces:
+        "*": argo-{{namespace}}
+        argo: argo
+      # The labels of the Agent Substrate worker pools every actor runs on. Default: any worker pool.
+      workerSelector:
+        workload: argo
+      # Worker pools a workflow may pick with the workflows.argoproj.io/actor-pool annotation, on the
+      # workflow or on an actor template, and the only namespaces that may pick each (default: every namespace).
+      workerPools:
+        gpu:
+          workerSelector:
+            gpu: "true"
+          namespaces: [ml]
+      # A namespace's own worker selector, in place of workerSelector.
+      namespaces:
+        team-a:
+          workerSelector:
+            workload: team-a
+      # Hosts every actor may reach over HTTPS, optionally with a credential from a Secret in a request header.
+      egress:
+      - host: llm-gateway.example
+        credential:
+          # The header the credential goes in. Default: Authorization.
+          header: Authorization
+          prefix: "Bearer "
+          secretKeyRef:
+            name: llm-token
+            key: token
+    limits:
+      # The size of an actor whose template sets none. Unlike a pod's requests
+      # and limits, an actor's size is reserved whole on its worker while it
+      # runs; a suspended actor holds none.
+      default:
+        cpu: "1"
+        memory: 1Gi
+      # The largest size an actor may ask for.
+      max:
+        cpu: "4"
+        memory: 8Gi
+      # Overrides of the max, key by key, per namespace.
+      namespaces:
+        argo:
+          max:
+            memory: 16Gi
+    # The longest an actor step's pre-signed S3 artifact URLs stay valid.
+    signedURLLifetime: 6h

@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"log"
 	"strings"
@@ -137,6 +138,7 @@ func PrintWorkflowHelper(wf *wfv1.Workflow, getArgs GetFlags) string {
 			}
 		}
 	}
+	out += printActors(wf)
 	printTree := true
 	if wf.Status.Nodes == nil {
 		printTree = false
@@ -239,7 +241,7 @@ func isNonBoundaryParentNode(node wfv1.NodeType) bool {
 }
 
 func isExecutionNode(node wfv1.NodeType) bool {
-	return (node == wfv1.NodeTypePod) || (node == wfv1.NodeTypeSkipped) || (node == wfv1.NodeTypeSuspend) || (node == wfv1.NodeTypeHTTP) || (node == wfv1.NodeTypePlugin)
+	return (node == wfv1.NodeTypePod) || (node == wfv1.NodeTypeSkipped) || (node == wfv1.NodeTypeSuspend) || (node == wfv1.NodeTypeHTTP) || (node == wfv1.NodeTypePlugin) || (node == wfv1.NodeTypeActor)
 }
 
 func insertSorted(wf *wfv1.Workflow, sortedArray []renderNode, item renderNode) []renderNode {
@@ -587,4 +589,27 @@ func getArtifactsString(node wfv1.NodeStatus) string {
 		artNames = append(artNames, art.Name)
 	}
 	return strings.Join(artNames, ",")
+}
+
+// printActors lists the workflow's actors (status.actors): name, key,
+// state, scope, how many steps ran in it and the node that last used it.
+// A keyed actor stays listed, Deleted, once the workflow completes; an
+// actor without a key is dropped when its step ends, and its name stays on
+// the step's node only.
+func printActors(wf *wfv1.Workflow) string {
+	if len(wf.Status.Actors) == 0 {
+		return ""
+	}
+	buf := new(bytes.Buffer)
+	w := tabwriter.NewWriter(buf, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintf(w, "  NAME\tKEY\tSTATE\tSCOPE\tSTEPS\tLAST NODE\n")
+	for _, a := range wf.Status.Actors {
+		lastNode := a.LastNodeID
+		if node, ok := wf.Status.Nodes[a.LastNodeID]; ok && node.DisplayName != "" {
+			lastNode = node.DisplayName
+		}
+		_, _ = fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%d\t%s\n", a.Name, cmp.Or(a.Key, "-"), a.State, a.Scope, a.StepCount, cmp.Or(lastNode, "-"))
+	}
+	_ = w.Flush()
+	return "\nActors:\n" + buf.String()
 }

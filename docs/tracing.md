@@ -319,7 +319,8 @@ Run the wait container of a workload.
 #### `run_worker_task`
 
 Run one task's whole flow in a worker process.
-Workflows never emits this span, because no command runs a worker.
+The executor emits this span once for each task, in a hot worker pool's worker or in an Agent Substrate actor.
+The controller configures no OTLP exporter in an actor, so spans from actors are not exported.
 
 |  attribute  |              explanation              |
 |-------------|---------------------------------------|

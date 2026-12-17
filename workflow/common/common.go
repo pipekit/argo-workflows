@@ -142,6 +142,26 @@ const (
 	LabelKeyTaskSetUID = workflow.WorkflowFullName + "/task-set-uid"
 	// LabelKeyInterrupt is a label the controller applies to a pooled WorkflowTaskResult to tell its worker to stop the task.
 	LabelKeyInterrupt = workflow.WorkflowFullName + "/interrupt"
+	// LabelKeyActorAgent is set to "true" on an agent pod that serves actors:
+	// the namespace's headless Service argo-agents selects it.
+	LabelKeyActorAgent = workflow.WorkflowFullName + "/actor-agent"
+	// AnnotationKeyActorsAbandon set to "true" on a workflow makes the
+	// controller, once the workflow has completed or is being deleted,
+	// remove its FinalizerActors without deleting or touching its actors,
+	// which stay in the actor runtime, and record their names in an Event.
+	// It is the way out when the actors cannot be deleted.
+	AnnotationKeyActorsAbandon = workflow.WorkflowFullName + "/actors-abandon"
+
+	// AnnotationKeyActorPool on a workflow, or on an actor template, names
+	// the worker pool, in actors.substrate.workerPools, that the actors
+	// its steps create run on. The template's wins over the workflow's.
+	AnnotationKeyActorPool = workflow.WorkflowFullName + "/actor-pool"
+
+	// AnnotationKeyActorTask is on every task result argo-agent creates for an
+	// actor step: its record of who it handed the task to. Only argo-agent
+	// writes it or reads what it holds. The workflow controller tells an actor
+	// step's result from a pod's by its presence.
+	AnnotationKeyActorTask = workflow.WorkflowFullName + "/actor-task"
 
 	// LabelKeyCronWorkflowCompleted is a label applied to the cron workflow when the configured stopping condition is achieved
 	LabelKeyCronWorkflowCompleted = workflow.CronWorkflowFullName + "/completed"
@@ -254,6 +274,11 @@ const (
 
 	// Finalizer blocks the deletion of pods until the controller captures their status.
 	FinalizerPodStatus = workflow.WorkflowFullName + "/status"
+
+	// FinalizerActors blocks the deletion of a workflow until every actor it
+	// is responsible for (status.actors) is deleted, released or, with
+	// AnnotationKeyActorsAbandon, abandoned.
+	FinalizerActors = workflow.WorkflowFullName + "/actors"
 
 	// LabelKeyConfigMapType is the label key for the type of configmap.
 	LabelKeyConfigMapType = "workflows.argoproj.io/configmap-type"

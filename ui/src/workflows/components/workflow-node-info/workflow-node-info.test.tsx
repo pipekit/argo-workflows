@@ -121,4 +121,45 @@ describe('WorkflowNodeInfo', () => {
         expect(screen.queryByRole('button', {name: /EVENTS/})).not.toBeInTheDocument();
         expect(services.info.getInfo).not.toHaveBeenCalled();
     });
+
+    it('offers the archived logs of a finished actor step, which runs in no pod', () => {
+        const {onShowContainerLogs} = renderNode(podNode({type: 'Actor', phase: 'Failed', ...archivedLogs} as Partial<NodeStatus>));
+
+        fireEvent.click(screen.getByRole('button', {name: /ARCHIVED LOGS/}));
+        expect(onShowContainerLogs).toHaveBeenCalledWith('my-wf-123', 'main');
+        expect(screen.queryByRole('button', {name: /EVENTS/})).not.toBeInTheDocument();
+        expect(services.info.getInfo).not.toHaveBeenCalled();
+    });
+
+    it('offers no logs for an actor step without archived logs', () => {
+        renderNode(podNode({type: 'Actor', phase: 'Succeeded'}));
+
+        expect(screen.queryByRole('button', {name: /LOGS/})).not.toBeInTheDocument();
+        expect(screen.getByText('No live logs: actor steps run in no pod, and this one has no archived logs.')).toBeInTheDocument();
+    });
+
+    it('shows the actor of an actor step, and that it has no live logs', () => {
+        renderNode(podNode({type: 'Actor', actorTask: {actorName: 'abc123-own-my-wf-123', dispatchedAt: ''}}));
+
+        // a one-off actor's record has left status.actors: the node names it
+        expect(screen.getByText('ACTOR NAME')).toBeInTheDocument();
+        expect(screen.getByText('abc123-own-my-wf-123')).toBeInTheDocument();
+        expect(screen.queryByText('ACTOR KEY')).not.toBeInTheDocument();
+        expect(screen.queryByText('POD NAME')).not.toBeInTheDocument();
+        expect(screen.getByText('No live logs: actor steps run in no pod. Its logs are archived when it finishes, if log archiving is enabled.')).toBeInTheDocument();
+        expect(screen.queryByRole('button', {name: /EVENTS/})).not.toBeInTheDocument();
+    });
+
+    it("shows a keyed actor step's key and points to its archived logs", () => {
+        const node = podNode({type: 'Actor', phase: 'Succeeded', actorTask: {actorName: 'abc123-repo', dispatchedAt: ''}, ...archivedLogs} as Partial<NodeStatus>);
+        const wf = workflow(node);
+        wf.status.actors = [{name: 'abc123-repo', key: 'repo', scope: 'argo-default', state: 'Deleted', stepCount: 2, lastNodeID: node.id}];
+        render(<WorkflowNodeInfo node={node} workflow={wf} links={[]} archived={false} onShowContainerLogs={jest.fn()} onShowEvents={jest.fn()} />);
+
+        expect(screen.getByText('abc123-repo')).toBeInTheDocument();
+        expect(screen.getByText('ACTOR KEY')).toBeInTheDocument();
+        expect(screen.getByText('repo')).toBeInTheDocument();
+        expect(screen.getByText('No live logs: actor steps run in no pod. Its archived logs are under ARCHIVED LOGS.')).toBeInTheDocument();
+        expect(screen.getByRole('button', {name: /ARCHIVED LOGS/})).toBeInTheDocument();
+    });
 });

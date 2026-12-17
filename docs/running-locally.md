@@ -134,7 +134,7 @@ To test SSO integration, use `PROFILE=sso`:
 make start PROFILE=sso
 ```
 
-Other profiles include `plugins` (executor plugins), `hotworkers` (hot worker pools, the stack `make test-hotworkers` needs) and `telemetry` (OpenTelemetry tracing to an in-cluster collector).
+Other profiles include `plugins` (executor plugins), `hotworkers` (hot worker pools, the stack `make test-hotworkers` needs), `actors` and `actors-substrate` (actor templates, on a fake or a real Agent Substrate: see [the actor tests](#running-the-actor-tests-against-agent-substrate)) and `telemetry` (OpenTelemetry tracing to an in-cluster collector).
 
 Other `make start` options, passed through to the in-cluster manifests: `API=false` (skip the Argo Server),
 `SECURE=true` (serve the API over TLS) and `POD_STATUS_CAPTURE_FINALIZER=false` (disable the pod status capture
@@ -195,6 +195,43 @@ Tests often fail: that's good. To diagnose failure:
   logged at `level=error`?
 
 If tests run slowly or time out, factory reset your Kubernetes cluster.
+
+#### Running The Actor Tests
+
+The actor tests run actor templates on a fake Agent Substrate, which runs each actor as a pod:
+
+```bash
+make start PROFILE=actors
+make test-actors
+```
+
+The `actors` profile needs a cluster that serves the ClusterTrustBundle API, as Kubernetes v1.37 does by default.
+
+#### Running The Actor Tests Against Agent Substrate
+
+The actor tests can also run against a real [Agent Substrate](https://github.com/agent-substrate/substrate) instead of the fake one.
+This is opt-in: nothing else installs or needs Agent Substrate.
+It works in the dev container, including on macOS with Docker Desktop, and needs about 3 GB of memory and 5 GB of disk on top of the usual stack.
+
+```bash
+make substrate-up                                # create the k3d cluster argo-substrate and install Agent Substrate
+make substrate-executor-image                    # push HEAD's argoexec to the cluster's registry and print its reference
+make start PROFILE=actors-substrate K3D_CLUSTER_NAME=argo-substrate ACTOR_EXECUTOR_IMAGE=<the printed reference>
+E2E_SUBSTRATE=true make test-actors
+make substrate-down                              # delete the cluster and its registry
+```
+
+`make substrate-up` fetches Agent Substrate's source at the release pinned in `hack/substrate/env.sh` and installs it with Agent Substrate's installer and release images, using gVisor sandboxes only.
+It creates the cluster from `hack/substrate/k3d.yaml`, because Agent Substrate needs Kubernetes features the default cluster does not enable, and a registry that Agent Substrate pulls the executor image from.
+It maps the `argo` namespace to the Agent Substrate `atespace` `argo-e2e`, grants the controller's service account `editor` there, installs `kubectl ate`, and checks that an actor template snapshots.
+Running it again is safe.
+
+The `actors-substrate` profile configures actors for this installation, gives the workflow controller Agent Substrate's CA and a token for it, and [prepares the `argo` namespace for actor steps](actor-template.md#configuring-agent-substrate).
+Agent Substrate pulls the executor image itself, pinned by digest, so `make start` needs the reference `make substrate-executor-image` prints; run both again after you change the executor.
+With `E2E_SUBSTRATE=true`, the tests that need the fake's controls are skipped, and the ones that need a real Agent Substrate run.
+
+The `Actors Substrate E2E` GitHub Actions workflow does the same nightly, and can be started by hand.
+It is not a required check.
 
 ### Running UI E2E tests locally
 

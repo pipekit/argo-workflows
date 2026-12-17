@@ -3,6 +3,8 @@
 // (rather than YAML files) so they are dependency-free and refactor-safe.
 // All use argosay, the lightweight image the Go e2e suite relies on.
 
+import {randomUUID} from 'crypto';
+
 import {NAMESPACE} from './auth';
 
 export const TEST_LABEL = 'workflows.argoproj.io/test';
@@ -10,6 +12,7 @@ export const TEST_LABEL = 'workflows.argoproj.io/test';
 export interface TestResource {
     metadata: {generateName?: string; name?: string; namespace?: string; labels?: Record<string, string>; annotations?: Record<string, string>};
     spec: unknown;
+    status?: unknown;
 }
 
 function base(generateName: string): Pick<TestResource, 'metadata'> {
@@ -65,6 +68,54 @@ export function dagWorkflow(generateName = 'e2e-dag-'): TestResource {
                 },
                 {name: 'echo', container: {image: ARGOSAY, args: ['echo', 'hello e2e']}}
             ]
+        }
+    };
+}
+
+/** The actor that `completedActorWorkflow` ran its step in. */
+export const ACTOR = {name: 'e2e-actor-repo', key: 'repo', scope: 'e2e-atespace', state: 'Deleted', stepCount: 1};
+
+/**
+ * A workflow whose only step ran in an actor, created already completed. Running
+ * one needs Agent Substrate, which the dev stack does not have. The controller
+ * leaves a workflow labelled completed alone, apart from archiving it.
+ */
+export function completedActorWorkflow(): TestResource {
+    // The graph starts from the node whose ID is the workflow's name, so the name cannot be left to the server.
+    const name = `e2e-actor-${randomUUID().slice(0, 8)}`;
+    // It ends now, because the controller's retention policy deletes the workflows that ended longest ago.
+    const now = new Date().toISOString();
+    const ended = {phase: 'Succeeded', startedAt: now, finishedAt: now, progress: '1/1'};
+    return {
+        metadata: {
+            name,
+            namespace: NAMESPACE,
+            labels: {
+                [TEST_LABEL]: 'true',
+                'workflows.argoproj.io/completed': 'true',
+                'workflows.argoproj.io/phase': 'Succeeded',
+                'workflows.argoproj.io/workflow-archiving-status': 'Pending'
+            }
+        },
+        spec: {
+            entrypoint: 'main',
+            templates: [{name: 'main', actor: {key: ACTOR.key, image: `${ARGOSAY}@sha256:${'0'.repeat(64)}`, command: ['/argosay']}}]
+        },
+        status: {
+            ...ended,
+            nodes: {
+                [name]: {
+                    ...ended,
+                    id: name,
+                    name,
+                    displayName: name,
+                    type: 'Actor',
+                    templateName: 'main',
+                    templateScope: `local/${name}`,
+                    actorTask: {actorName: ACTOR.name, dispatchedAt: now}
+                }
+            },
+            actors: [{...ACTOR, lastNodeID: name}]
         }
     };
 }

@@ -589,7 +589,12 @@ export function isArchivedWorkflow(wf?: Workflow): boolean {
     return labelValue === 'Archived' || labelValue === 'Persisted';
 }
 
-export type NodeType = 'Pod' | 'Container' | 'Steps' | 'StepGroup' | 'DAG' | 'Retry' | 'Skipped' | 'TaskGroup' | 'Suspend';
+export type NodeType = 'Pod' | 'Container' | 'Steps' | 'StepGroup' | 'DAG' | 'Retry' | 'Skipped' | 'TaskGroup' | 'Suspend' | 'Actor';
+
+// isExecutorNode is whether a node is a step that the executor runs, in a pod or in an actor
+export function isExecutorNode(node: NodeStatus): boolean {
+    return node.type === 'Pod' || node.type === 'Actor';
+}
 
 export interface NodeStatus {
     /**
@@ -725,6 +730,11 @@ export interface NodeStatus {
      * PooledTask records the task of a node whose template has a pool, which runs on a pool's worker pod instead of its own pod.
      */
     pooledTask?: PooledTaskStatus;
+
+    /**
+     * ActorTask records the task of an actor step: the actor it was handed to.
+     */
+    actorTask?: ActorTaskStatus;
 }
 
 export interface TemplateRef {
@@ -802,6 +812,56 @@ export interface WorkflowStatus {
     storedWorkflowTemplateSpec?: WorkflowSpec;
 
     artifactRepositoryRef?: ArtifactRepositoryRefStatus;
+
+    /**
+     * Actors records the actors the workflow is responsible for. An actor with a key stays listed, Deleted, once the
+     * workflow completes; an actor without a key is dropped when its step ends.
+     */
+    actors?: ActorStatus[];
+}
+
+export type ActorState = 'Creating' | 'Running' | 'Suspended' | 'Crashed' | 'Deleted' | 'Released';
+
+/**
+ * ActorStatus records an actor the workflow is responsible for.
+ */
+export interface ActorStatus {
+    /**
+     * Name is the actor's runtime name. Each re-creation gets a new name.
+     */
+    name: string;
+    /**
+     * Key is the actor's key, empty for an actor without a key.
+     */
+    key?: string;
+    /**
+     * Scope is the runtime's isolation scope the actor runs in: an atespace on Agent Substrate.
+     */
+    scope: string;
+    state: ActorState;
+    /**
+     * StepCount is how many steps have run in the actor so far.
+     * It goes back to 0 when the step that created the actor has a retryStrategy and fails, because the actor is then deleted and its key reads as never created.
+     */
+    stepCount?: number;
+    /**
+     * LastNodeID is the ID of the node that last used the actor.
+     */
+    lastNodeID?: string;
+    image?: string;
+}
+
+/**
+ * ActorTaskStatus records the task of an actor step.
+ */
+export interface ActorTaskStatus {
+    /**
+     * ActorName is the runtime name of the actor the task was handed to.
+     */
+    actorName: string;
+    taskResultUID?: string;
+    dispatchedAt: kubernetes.Time;
+    deadline?: kubernetes.Time;
 }
 
 export interface Condition {

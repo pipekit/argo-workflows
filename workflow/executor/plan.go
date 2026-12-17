@@ -24,6 +24,10 @@ const (
 	// and collects each task while its main container, looping, runs the
 	// pool's tasks one after another.
 	LayoutPool
+	// LayoutActor is an actor's executor (`argoexec actor`): one process
+	// prepares each task it pulls from argo-agent in a directory tree of
+	// its own, runs the task's command as its child, and collects it.
+	LayoutActor
 )
 
 // linksInputArtifacts reports whether main sees its input artifacts as
@@ -44,6 +48,8 @@ func (l Layout) String() string {
 		return "agent"
 	case LayoutPool:
 		return "pool"
+	case LayoutActor:
+		return "actor"
 	}
 	return fmt.Sprintf("Layout(%d)", int(l))
 }
@@ -55,8 +61,12 @@ func (l Layout) String() string {
 // and loads everything in parallel, and in both pods the Run phase waits
 // for main's container. A pool pod's worker prepares like the
 // init-less supervisor, but into the task's own directories after clearing
-// what other tasks left, then hands the task to main and waits for it. The
-// template decides how outputs are collected.
+// what other tasks left, then hands the task to main and waits for it. An
+// actor's executor clears the task's output paths of what an earlier step
+// left, refuses a task with an artifact it cannot load or save, prepares
+// it in its own directories, loads its artifacts through the pre-signed URLs
+// argo-agent gave it, runs its command itself, and saves its output
+// artifacts and its archived log through their URLs. The template decides how outputs are collected.
 func planFor(tmpl *wfv1.Template, layout Layout, inputPlugins []wfv1.ArtifactPluginName) Plan {
 	plan := Plan{
 		Prepare: []Stage{installArgoexec, stageFiles, loadArtifacts},
@@ -73,6 +83,9 @@ func planFor(tmpl *wfv1.Template, layout Layout, inputPlugins []wfv1.ArtifactPlu
 	case LayoutPool:
 		plan.Prepare = []Stage{clearPool, createPoolTask, stageFiles, Parallel(load...), writePoolTask}
 		plan.Run = []Stage{initializeOutput, runInPool}
+	case LayoutActor:
+		plan.Prepare = []Stage{clearOutputPaths, checkActorArtifacts, createActorTask, stageFiles, loadArtifacts}
+		plan.Run = []Stage{runInActor}
 	}
 	if tmpl.Resource != nil {
 		plan.Collect = []Stage{reportLogs}

@@ -1,0 +1,88 @@
+# An agent that drafts, waits for your feedback, then revises, in one Agent
+# Substrate actor that keeps the conversation. The actor is suspended, and uses
+# no compute, while the workflow waits at "review".
+#
+#   argo submit actor-agent.yaml -p model=<model>
+#   argo node set @latest --node-field-selector displayName=review -p feedback="Shorter, please."
+#   argo resume @latest
+#
+# It needs Agent Substrate, and an API key that Agent Substrate adds to the
+# requests, so the key never enters the actor. To set both up, or to use another
+# provider than OpenRouter, see
+# https://argo-workflows.readthedocs.io/en/latest/actor-template-getting-started/#5-run-an-agent
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: agent-
+  labels:
+    workflows.argoproj.io/no-test: "environment"
+  annotations:
+    workflows.argoproj.io/description: |
+      Drafts with a model in an actor, waits for feedback, then revises in the same conversation.
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+    - name: model
+    - name: url
+      value: https://openrouter.ai/api/v1/chat/completions
+  templates:
+  - name: main
+    steps:
+    - - name: draft
+        template: chat
+        arguments:
+          parameters: [{name: message, value: Write a three-line release note for actor templates.}]
+    - - name: review
+        template: review
+    - - name: revise
+        template: chat
+        arguments:
+          parameters: [{name: message, value: "{{steps.review.outputs.parameters.feedback}}"}]
+
+  - name: chat
+    inputs:
+      parameters: [{name: message}]
+    actor:
+      key: agent  # both steps use the same actor, so "revise" finds the conversation
+      image: python:3.14-alpine@sha256:fc403c2c50f4565c87acd31ec1c134cd3bbd7819a35f3018307515d7ed1f6c86
+      env:
+      - {name: URL, value: "{{workflow.parameters.url}}"}
+      - {name: MODEL, value: "{{workflow.parameters.model}}"}
+      - {name: MESSAGE, value: "{{inputs.parameters.message}}"}
+      command: [python3]
+      source: |
+        import json, os
+        from pathlib import Path
+        from urllib.request import Request, urlopen
+
+        # Continue the conversation kept in the actor, or start one.
+        history = Path("/tmp/conversation.json")
+        messages = json.loads(history.read_text()) if history.exists() else []
+        messages.append({"role": "user", "content": os.environ["MESSAGE"]})
+
+        # Ask the model. Agent Substrate replaces the placeholder with the real key.
+        response = urlopen(Request(
+            os.environ["URL"],
+            headers={
+                "Authorization": "Bearer placeholder",
+                "Content-Type": "application/json",
+                "User-Agent": "argo-actor-agent",  # some providers block Python's own
+            },
+            data=json.dumps({"model": os.environ["MODEL"], "messages": messages}).encode(),
+        ))
+        reply = json.load(response)["choices"][0]["message"]["content"]
+
+        # Keep the conversation for the next step.
+        messages.append({"role": "assistant", "content": reply})
+        history.write_text(json.dumps(messages))
+        Path("/tmp/reply.txt").write_text(reply)
+    outputs:
+      parameters:
+      - {name: reply, valueFrom: {path: /tmp/reply.txt}}
+
+  - name: review
+    suspend: {}
+    outputs:
+      parameters:
+      - {name: feedback, valueFrom: {supplied: {}}}
