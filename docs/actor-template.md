@@ -167,8 +167,12 @@ kubectl patch workflow my-workflow --type json -p '[{"op": "test", "path": "/met
 
 Removing the finalizer by hand leaves the workflow's actors in Agent Substrate: delete them there, for example with `kubectl ate delete actor`.
 
-If you roll the workflow controller back to a version without actor templates, it never removes the `workflows.argoproj.io/actors` finalizer.
-Before the rollback, delete the workflows that ran actor steps, or let them complete, and wait until their finalizers are gone.
+A version of the workflow controller without actor templates does not start while `actors` is in the `workflow-controller-configmap`, and never removes the `workflows.argoproj.io/actors` finalizer.
+So before you roll back to one:
+
+1. Delete the workflows that ran actor steps, or let them complete, and wait until their finalizers are gone.
+2. Remove `actors` from the ConfigMap. Do this second: without it, the workflow controller cannot delete actors.
+
 After the rollback, a workflow that still has the finalizer cannot be deleted until you remove it by hand, as above.
 
 An actor whose step was stopped is deleted or suspended once the step has stopped, at most 60 seconds later.
