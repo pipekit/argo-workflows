@@ -70,8 +70,10 @@ An actor's size is a reservation, not a request or limit in the pod sense.
 A pod's requests are only a scheduling hint and its limits only cap its use, but an actor's whole size is reserved on its Agent Substrate worker for as long as it runs, whether or not the step uses it.
 Agent Substrate does not overcommit workers, so the sizes of the running actors bound how many fit on a worker, and a suspended actor holds none.
 The size also caps the actor: on gVisor it covers the whole sandbox, including gVisor's own processes.
-Allow about 128Mi of memory and little CPU for the executor in the actor, and size the actor as that plus what its step needs: 250m and 256Mi suit a small shell or Python step.
-On gVisor, a Python step in an actor of 256Mi was killed once it had allocated about 200Mi.
+Allow about 64Mi of memory and little CPU for the executor and gVisor, more if the step starts many processes, and size the actor as that plus what its step needs: 250m and 256Mi suit a small shell or Python step.
+On gVisor, a Python step could allocate between 200Mi and 224Mi in an actor of 256Mi, and between 960Mi and 1000Mi in one of 1Gi.
+Files in `/tmp` count towards the size.
+An actor that reaches its size slows down and is then killed as a whole, usually within seconds, but it can also hang, so set a `timeout` on a step that may run out of memory.
 An actor larger than every worker that its worker selector picks fails its step at once, with a message that names its size, instead of waiting for room.
 
 How a step finds its actor:
