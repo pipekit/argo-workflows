@@ -29,10 +29,10 @@ import (
 //
 // An actor whose step was interrupted is deleted only once its executor has
 // reported, or the step's grace period is over, and argo-agent is kept until
-// then, so the interrupt reaches the executor. An actor the controller cannot delete keeps the
-// finalizer: the runtime is gone or unreachable, or the actor's namespace
-// is mapped to another atespace than the one recorded for it, where the
-// controller makes no call. A Warning event on the workflow names the way
+// then, so the interrupt reaches the executor. An actor the controller cannot
+// delete keeps the finalizer: the runtime is gone or unreachable, or the
+// actor's namespace is mapped to another atespace than the one recorded for it,
+// where the controller makes no call. A Warning event on the workflow names the way
 // out: the workflows.argoproj.io/actors-abandon annotation, which releases
 // the finalizer and leaves the actors in the runtime.
 

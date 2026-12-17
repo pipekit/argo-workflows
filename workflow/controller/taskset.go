@@ -93,9 +93,9 @@ func (woc *wfOperationCtx) getDeleteTaskAndNodePatch(nodes wfv1.Nodes) (tasksPat
 	return
 }
 
-// markTaskSetNodesError ends the unended HTTP, plugin and actor nodes, which
-// have no agent pod, with err. An actor runs its task's command outside that
-// pod, so the task of an actor node is interrupted.
+// markTaskSetNodesError ends the unended HTTP, plugin and actor nodes with err,
+// as their agent pod has failed for good or can't be created. An actor runs its
+// task's command outside that pod, so the task of an actor node is interrupted.
 func (woc *wfOperationCtx) markTaskSetNodesError(ctx context.Context, err error) {
 	for _, node := range woc.wf.Status.Nodes {
 		switch {

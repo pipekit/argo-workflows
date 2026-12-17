@@ -172,7 +172,8 @@ A version of the workflow controller without actor templates does not start whil
 So before you roll back to one:
 
 1. Delete the workflows that ran actor steps, or let them complete, and wait until their finalizers are gone.
-2. Remove `actors` from the ConfigMap. Do this second: without it, the workflow controller cannot delete actors.
+2. Remove `actors` from the ConfigMap.
+   Do this second: without it, the workflow controller cannot delete actors.
 
 After the rollback, a workflow that still has the finalizer cannot be deleted until you remove it by hand, as above.
 
@@ -639,7 +640,7 @@ Set the [`COMPLETED_REQUEUE_TIME_MS`](environment-variables.md#completed_requeue
 Artifacts:
 
 * S3 only, with access keys in a Secret that the workflow's ServiceAccount can read, apart from raw input artifacts, which need no artifact repository.
-  IRSA, workload identity, `useSDKCreds`, `roleARN`, `caSecret`, encryption, `createBucketIfNotPresent`, and `archive: none` (directory) artifacts are not supported: they error the node when argo-agent hands the step out, with the reason in the node's message.
+  IRSA, workload identity, `useSDKCreds`, `roleARN`, `caSecret`, encryption, `createBucketIfNotPresent`, and output artifacts with `archive: none` are not supported: they error the node when argo-agent hands the step out, with the reason in the node's message.
 * An actor reaches only the S3 endpoint of the workflow's artifact repository, at the same host and port, and the hosts in `actors.substrate.egress`: an artifact with any other S3 endpoint is refused.
   An S3 host listed in `actors.substrate.egress`, which can be the artifact repository's, is reached through the egress gateway's HTTPS rule: on port 443 only, without `insecure: true`, and not if the rule puts a credential in the `Authorization` header.
   An artifact at the artifact repository's endpoint must have the same `insecure` setting as the repository.
@@ -651,7 +652,7 @@ Artifacts:
   A region that argo-agent's S3 client does not know, such as a China region, errors the node when argo-agent hands the step out.
 * At most 5GB per output artifact.
 * Output URLs are signed when the step is handed out, for `actors.signedURLLifetime` (default 6h) at most, so a step that runs longer than that cannot save its output artifacts or archived log.
-  If the step has a deadline, they are valid until 30 seconds after its deadline and grace period at most, so what a step killed at its deadline left is saved.
+  If the step's deadline comes sooner, they are valid until 30 seconds after its deadline and grace period, so what a step killed at its deadline left is saved.
 * Only declared outputs are kept.
 * A step whose result is too large for a Kubernetes object, for example because of a large output parameter or `outputs.result`, errors, or stays `Failed` if its command failed, and keeps only its exit code: save large outputs as artifacts.
 * The artifact repository's endpoint becomes an egress host of the actor, chosen by whoever can write artifact repository ConfigMaps in the namespace.
@@ -700,6 +701,8 @@ Stop, deadlines and failures:
   If the step reports later, or its actor has crashed, they are lost: files it saved to the artifact repository are not recorded on the node, and artifact GC does not delete them.
 * When the actor or its executor crashes, the step's log is not archived: its output is only in the log of the Agent Substrate worker pod.
 * Time spent `Pending`, including about 16 seconds for Agent Substrate's first snapshot of a new image, counts towards `timeout`.
+* If argo-agent's pod fails for good or cannot be created, the workflow's running and waiting actor steps error at once.
+  The workflow waits at most 60 seconds for the running ones to report, as when it is stopped.
 * If argo-agent restarts while a step runs and the executor cannot report the step's result, the node fails 60 seconds after its deadline, or, with no deadline, waits for `argo stop` or `argo terminate`.
 * A crash is noticed within 10 seconds.
 * A workflow with actors cannot be deleted while Agent Substrate is unreachable, or while its namespace is mapped to another atespace than its actors', unless it is annotated `workflows.argoproj.io/actors-abandon: "true"`, which leaves its actors in Agent Substrate.

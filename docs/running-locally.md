@@ -205,7 +205,7 @@ make start PROFILE=actors
 make test-actors
 ```
 
-The `actors` profile needs a cluster that serves the `ClusterTrustBundle` API, as Kubernetes v1.37 does by default.
+The `actors` profile needs a cluster that serves the ClusterTrustBundle API, as Kubernetes v1.37 does by default.
 
 #### Running The Actor Tests Against Agent Substrate
 

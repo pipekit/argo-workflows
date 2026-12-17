@@ -38,7 +38,8 @@ const (
 const MaxBodyBytes = 4 << 20
 
 // DefaultGracePeriod is the executor's grace period. argo-agent signs a
-// task's artifact URLs for that long after its deadline.
+// task's artifact URLs for that long after its deadline, and a little longer
+// for its outputs.
 const DefaultGracePeriod = actors.GracePeriod
 
 // Endpoints argo-agent serves, relative to its base URL. {nodeID} is the

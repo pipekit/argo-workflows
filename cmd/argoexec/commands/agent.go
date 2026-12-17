@@ -136,9 +136,9 @@ func NewAgentMainCommand() *cobra.Command {
 // listener keeps serving until ctx ends, at SIGTERM: the workflow
 // controller deletes argo-agent only once it has removed the workflow's
 // actors finalizer. A workflow completes once its interrupted actor steps
-// have reported or their grace period is over, so until then the executor of
-// one that hasn't stopped can still reach argo-agent, which answers its
-// control long poll 410 Gone: that is its interrupt.
+// have reported or their grace period is over. The executor of one that still
+// hasn't stopped can reach argo-agent until it is deleted, and is answered 410
+// Gone on its control long poll: that is its interrupt.
 func runAgentServingActors(ctx context.Context, agent func(context.Context) error, serve func(context.Context) (stop func(), err error)) error {
 	stop, err := serve(ctx)
 	if err != nil {
