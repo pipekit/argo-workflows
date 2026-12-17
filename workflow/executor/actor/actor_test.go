@@ -1275,7 +1275,7 @@ func TestRun_ArchivesLogsOfFailedTask(t *testing.T) {
 		deadline              time.Duration
 	}{
 		{name: "command fails", script: "echo failing; exit 3", message: "main: Error (exit code 3)"},
-		{name: "deadline", script: "echo failing; sleep 30", message: common.DeadlineExceededMessage, deadline: time.Second},
+		{name: "deadline", script: "echo failing; sleep 30", message: common.DeadlineExceededMessage, deadline: 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := newFakeAgent(t)
@@ -1283,6 +1283,7 @@ func TestRun_ArchivesLogsOfFailedTask(t *testing.T) {
 			startActor(t, agent, time.Second)
 			task := shellTask("wf-1", tc.script)
 			if tc.deadline != 0 {
+				// Sent in whole seconds, so up to a second sooner.
 				task.Deadline = &metav1.Time{Time: time.Now().Add(tc.deadline)}
 			}
 			archiveLogsTo(&task, store, "/main.log")
