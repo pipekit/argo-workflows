@@ -56,6 +56,8 @@ type Pool struct {
 	now func() time.Time
 	// requeue queues a workflow, by key, at once.
 	requeue func(key string)
+	// onPanic is told of each call that panicked.
+	onPanic func(ctx context.Context)
 
 	// cancel cancels the calls in flight.
 	cancel context.CancelFunc
@@ -92,10 +94,11 @@ type request struct {
 }
 
 // NewPool starts a pool calling rt. Its calls carry ctx's values, and
-// are cancelled when it stops, not when ctx is.
-func NewPool(ctx context.Context, rt actors.Runtime, breaker *Breaker, now func() time.Time, requeue func(string)) *Pool {
+// are cancelled when it stops, not when ctx is. requeue queues the workflow of
+// a call that returned, and onPanic is told of each call that panicked.
+func NewPool(ctx context.Context, rt actors.Runtime, breaker *Breaker, now func() time.Time, requeue func(string), onPanic func(context.Context)) *Pool {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	p := &Pool{rt: rt, breaker: breaker, now: now, requeue: requeue, cancel: cancel, calls: map[string]*request{}}
+	p := &Pool{rt: rt, breaker: breaker, now: now, requeue: requeue, onPanic: onPanic, cancel: cancel, calls: map[string]*request{}}
 	p.cond = sync.NewCond(&p.mu)
 	for range PoolSize {
 		p.wg.Go(func() { p.work(ctx) })
@@ -266,7 +269,8 @@ func (p *Pool) make(ctx context.Context, c *request) (value any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			logging.RequireLoggerFromContext(ctx).WithFields(logging.Fields{"workflow": c.wfKey, "call": c.id, "r": r, "stack": string(debug.Stack())}).Error(ctx, "Recovered from panic in an actor runtime call")
-			value, err = nil, fmt.Errorf("the actor runtime call panicked: %v", r)
+			p.onPanic(ctx)
+			err = fmt.Errorf("the actor runtime call panicked: %v", r)
 		}
 	}()
 	return c.call(ctx, p.rt)

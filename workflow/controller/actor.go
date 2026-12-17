@@ -150,6 +150,8 @@ type actorRuntimeHolder struct {
 	now func() time.Time
 	// requeue queues a workflow, by key, at once.
 	requeue func(key string)
+	// onPanic counts a panic recovered in a runtime call.
+	onPanic func(ctx context.Context)
 }
 
 // SetActorRuntime makes the controller run actor steps with rt, or, with a
@@ -167,6 +169,7 @@ func (wfc *WorkflowController) SetActorRuntime(ctx context.Context, rt actors.Ru
 	h.settings = settings.withDefaults()
 	h.breaker = actorcalls.NewBreaker(h.settings.callTimeout)
 	h.requeue = func(key string) { wfc.wfQueue.Add(key) }
+	h.onPanic = func(ctx context.Context) { wfc.metrics.OperationPanic(ctx) }
 	h.pool = h.newPool(ctx)
 	h.mu.Unlock()
 	if old != nil {
@@ -183,7 +186,7 @@ func (h *actorRuntimeHolder) newPool(ctx context.Context) *actorcalls.Pool {
 	if h.runtime == nil {
 		return nil
 	}
-	return actorcalls.NewPool(ctx, h.runtime, h.breaker, h.clock, h.requeue)
+	return actorcalls.NewPool(ctx, h.runtime, h.breaker, h.clock, h.requeue, h.onPanic)
 }
 
 func (h *actorRuntimeHolder) clock() time.Time {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func newTestActorPool(t *testing.T, rt actors.Runtime, clock *testingclock.FakeC
 		mu.Lock()
 		defer mu.Unlock()
 		queued = append(queued, key)
-	})
+	}, func(context.Context) {})
 	t.Cleanup(func() { pool.Stop() })
 	return pool, func() []string {
 		mu.Lock()
@@ -229,6 +230,8 @@ func TestActorPoolCallPanics(t *testing.T) {
 	rt := fake.New()
 	rt.AddNamespace("default", "argo-default")
 	pool, queued := newTestActorPool(t, panicRuntime{rt}, testingclock.NewFakeClock(time.Now()))
+	var panics atomic.Int32
+	pool.onPanic = func(context.Context) { panics.Add(1) }
 	calls := NewCaller(pool, "default/wf")
 	for i := range PoolSize + 1 {
 		start := actors.StartRequest{Actor: actors.ActorRef{Namespace: "default", Scope: "argo-default", Name: fmt.Sprintf("a%d", i)}, Image: actorImage}
@@ -239,5 +242,6 @@ func TestActorPoolCallPanics(t *testing.T) {
 		require.EqualError(t, err, "the actor runtime call panicked: a bug in the runtime")
 		assert.False(t, actors.IsTransient(err))
 	}
+	assert.Equal(t, int32(PoolSize+1), panics.Load(), "each is counted")
 	require.Eventually(t, func() bool { return len(queued()) == PoolSize+1 }, 10*time.Second, time.Millisecond, "the workflow is queued as for any other call")
 }

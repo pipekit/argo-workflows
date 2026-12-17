@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	apiv1 "k8s.io/api/core/v1"
 	apierr "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
@@ -1318,4 +1319,27 @@ func TestActorNamespaceMappedElsewhere(t *testing.T) {
 			assert.NotEqual(t, wfv1.ActorDeleted, h.actor(name).State)
 		})
 	}
+}
+
+// panickingRuntime is a runtime whose Start panics.
+type panickingRuntime struct{ actors.Runtime }
+
+func (panickingRuntime) Start(context.Context, actors.StartRequest) (actors.StartResult, error) {
+	panic("a bug in the runtime")
+}
+
+// A runtime call that panics fails its step, and is counted as a panic of the
+// operation itself is.
+func TestActorRuntimePanicCounted(t *testing.T) {
+	h := newActorHarness(t, keyedSteps)
+	h.setRuntime(panickingRuntime{h.rt}, ActorSettings{})
+	for range 5 {
+		h.reconcile()
+		h.readyAgentIfCreated()
+	}
+	assert.Equal(t, "the actor runtime call panicked: a bug in the runtime", h.node("create").Message)
+	attribs := attribute.NewSet(attribute.String("cause", "OperationPanic"))
+	count, err := testExporter.GetInt64CounterValue(h.ctx(), "error_count", &attribs)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), count)
 }
