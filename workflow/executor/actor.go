@@ -119,7 +119,7 @@ func (p *Process) NewActorSink(channel ActorChannel) *ActorSink {
 	return &ActorSink{resultRetry: p.resultRetry(), channel: channel}
 }
 
-// Start does nothing: argo-agent created the result at hand-out.
+// Start does nothing: argo-agent created the result just before hand-out.
 func (s *ActorSink) Start(context.Context) error { return nil }
 
 // Report merges r into what Finalize writes.

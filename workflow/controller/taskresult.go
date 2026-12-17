@@ -153,8 +153,9 @@ func podFinished(pod *apiv1.Pod) bool {
 	return pod.Status.Phase == apiv1.PodSucceeded || pod.Status.Phase == apiv1.PodFailed
 }
 
-// outputsFinalized reports whether the executor has written the TaskResult's final
-// outputs, after main exits, by setting report-outputs-completed to "true".
+// outputsFinalized reports whether the TaskResult is final: report-outputs-completed
+// is "true". The executor sets it with the final outputs, after main exits, or
+// argo-agent does for an actor's task it didn't hand over.
 func outputsFinalized(result *wfv1.WorkflowTaskResult) bool {
 	return result.Labels[common.LabelKeyReportOutputsCompleted] == "true"
 }

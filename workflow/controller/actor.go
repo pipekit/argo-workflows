@@ -1065,8 +1065,9 @@ func actorTaskTakenBack(result *wfv1.WorkflowTaskResult) bool {
 // which makes the node Running, and once the executor has written its
 // outputs, the node takes its phase and message. A node failed while its task
 // was out, as by a stop, keeps its phase and message and takes only the
-// outputs, for which it waits (interruptActorNode). A result for any other
-// node that has ended is ignored.
+// outputs, for which it waits (interruptActorNode). A result argo-agent
+// completed as taken back (actorTaskTakenBack), or one for any other node that
+// has ended, is ignored.
 func (woc *wfOperationCtx) reconcileActorResult(ctx context.Context, result *wfv1.WorkflowTaskResult) bool {
 	node, err := woc.wf.Status.Nodes.Get(result.Name)
 	if err != nil || node.Type != wfv1.NodeTypeActor {

@@ -701,8 +701,9 @@ Stop, deadlines and failures:
   If the step reports later, or its actor has crashed, they are lost: files it saved to the artifact repository are not recorded on the node, and artifact GC does not delete them.
 * When the actor or its executor crashes, the step's log is not archived: its output is only in the log of the Agent Substrate worker pod.
 * Time spent `Pending`, including about 16 seconds for Agent Substrate's first snapshot of a new image, counts towards `timeout`.
-* If argo-agent's pod fails for good or cannot be created, the workflow's running and waiting actor steps error at once.
-  The workflow waits at most 60 seconds for the running ones to report, as when it is stopped.
+* If argo-agent's pod fails, the workflow controller replaces it, at most once a minute, and actor steps carry on.
+  If it cannot be replaced, for example because the Kubernetes API refuses to create the pod, the workflow's running and waiting actor steps error at once.
+  Without argo-agent the running ones can neither be stopped nor report: the workflow waits 60 seconds for them, then deletes or suspends their actors, and their outputs and archived logs are lost.
 * If argo-agent restarts while a step runs and the executor cannot report the step's result, the node fails 60 seconds after its deadline, or, with no deadline, waits for `argo stop` or `argo terminate`.
 * A crash is noticed within 10 seconds.
 * A workflow with actors cannot be deleted while Agent Substrate is unreachable, or while its namespace is mapped to another atespace than its actors', unless it is annotated `workflows.argoproj.io/actors-abandon: "true"`, which leaves its actors in Agent Substrate.

@@ -34,12 +34,14 @@ import (
 // fulfilled, and the workflow's completion, which deletes the task results,
 // waits. On stop its template fails meanwhile, as with pods, so an exit
 // handler may start. The wait ends with the task's final result, whose
-// outputs the node gets (reconcileActorResult); when its actor has crashed or
-// gone, so nothing reports; or when the backstop, the grace period plus
-// backstopSlack, passes (actorGraceLeft). It is counted from the node's
-// FinishedAt, so a controller restart doesn't change it. A task not handed
-// out, and now never to be (withdrawActorTask), has nothing to stop or report,
-// so its node is fulfilled at once.
+// outputs the node gets (reconcileActorResult); when argo-agent completes the
+// result without a phase, as it never handed the task out
+// (actorTaskTakenBack); when its actor has crashed or gone, so nothing reports;
+// or when the backstop, the grace period plus backstopSlack, passes
+// (actorGraceLeft). It is counted from the node's FinishedAt, so a controller
+// restart doesn't change it. A task not handed out, and now never to be
+// (withdrawActorTask), has nothing to stop or report, so its node is fulfilled
+// at once.
 //
 // The actor stays busy as long, and only then is it settled as any ended
 // step's actor is, reverted to its checkpoint or suspended as the step left
@@ -98,7 +100,8 @@ func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.No
 	result, inDoubt := woc.withdrawActorTask(ctx, node)
 	if result != nil {
 		// It may have come after this operation read the results: the step
-		// may have been handed out, or have ended, first.
+		// may have been handed out, or have ended, first, or argo-agent may
+		// already have completed the result as taken back.
 		woc.reconcileActorResult(ctx, result)
 		current, err := woc.wf.Status.Nodes.Get(node.ID)
 		if err != nil || current.Fulfilled() {
