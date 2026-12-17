@@ -475,7 +475,7 @@ Every key is described in the [`workflow-controller-configmap` reference](workfl
     If the Service is missing, or the workflow controller may not read it, actor steps fail at once and say which.
     Once the workflow controller has found the Service, it does not check it again for five minutes.
 4. Label the workflow controller's namespace `ate.dev/api-access=true`, so that Agent Substrate admits the controller to its control API.
-5. Give the workflow controller Deployment a projected ServiceAccount token with audience `api.ate-system.svc`, and the trust bundle of Agent Substrate's control API, as a projected `ClusterTrustBundle` of signer `servicedns.podcert.ate.dev/identity` with the label `podcert.ate.dev/canarying: live`.
+5. Give the workflow controller Deployment a projected ServiceAccount token with audience `api.ate-system.svc`, and the trust bundle of Agent Substrate's control API, as a projected ClusterTrustBundle of signer `servicedns.podcert.ate.dev/identity` with the label `podcert.ate.dev/canarying: live`.
    The workflow controller also gives argo-agent pods the issuer's trust bundle this way.
 6. Push the `argoexec` image to a registry Agent Substrate can pull from, and pin it by digest in `actors.substrate.executorImage`.
    Without `executorImage`, actors use the workflow controller's executor image: `--executor-image`, else `executor.image` in the `workflow-controller-configmap`, else `quay.io/argoproj/argoexec:<version>`.
@@ -639,7 +639,7 @@ Set the [`COMPLETED_REQUEUE_TIME_MS`](environment-variables.md#completed_requeue
 Artifacts:
 
 * S3 only, with access keys in a Secret that the workflow's ServiceAccount can read, apart from raw input artifacts, which need no artifact repository.
-  IRSA, workload identity, `useSDKCreds`, `roleARN`, `caSecret`, encryption, `createBucketIfNotPresent`, and `archive: none` (directory) artifacts error the node when argo-agent hands the step out, since a pre-signed URL is one object.
+  IRSA, workload identity, `useSDKCreds`, `roleARN`, `caSecret`, encryption, `createBucketIfNotPresent`, and `archive: none` (directory) artifacts are not supported: they error the node when argo-agent hands the step out, with the reason in the node's message.
 * An actor reaches only the S3 endpoint of the workflow's artifact repository, at the same host and port, and the hosts in `actors.substrate.egress`: an artifact with any other S3 endpoint is refused.
   An S3 host listed in `actors.substrate.egress`, which can be the artifact repository's, is reached through the egress gateway's HTTPS rule: on port 443 only, without `insecure: true`, and not if the rule puts a credential in the `Authorization` header.
   An artifact at the artifact repository's endpoint must have the same `insecure` setting as the repository.
@@ -650,8 +650,8 @@ Artifacts:
   So is an AWS endpoint with a port other than its scheme's default.
   A region that argo-agent's S3 client does not know, such as a China region, errors the node when argo-agent hands the step out.
 * At most 5GB per output artifact.
-* Outputs are signed when the step is handed out, so a step that runs longer than `actors.signedURLLifetime` (default 6h) or its deadline cannot save its outputs.
-  Outputs and the archived log have 30 more seconds after the deadline and grace period, so what a step killed at its deadline left is saved.
+* Output URLs are signed when the step is handed out, for `actors.signedURLLifetime` (default 6h) at most, so a step that runs longer than that cannot save its output artifacts or archived log.
+  If the step has a deadline, they are valid until 30 seconds after its deadline and grace period at most, so what a step killed at its deadline left is saved.
 * Only declared outputs are kept.
 * A step whose result is too large for a Kubernetes object, for example because of a large output parameter or `outputs.result`, errors, or stays `Failed` if its command failed, and keeps only its exit code: save large outputs as artifacts.
 * The artifact repository's endpoint becomes an egress host of the actor, chosen by whoever can write artifact repository ConfigMaps in the namespace.
