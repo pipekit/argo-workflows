@@ -48,7 +48,7 @@ const actorCleanupUnavailableInterval = 30 * time.Second
 // state Crashed. An actor without a key is always deleted. A workflow
 // annotated to abandon its actors has them left as they are instead.
 func (woc *wfOperationCtx) finishWorkflowActors(ctx context.Context) {
-	if !hasActorsFinalizer(woc.wf) || woc.abandonFinishedWorkflowActors(ctx) {
+	if !hasActorsFinalizer(woc.wf) || woc.abandonFinishedWorkflowActors(ctx) || woc.finishWithoutActorsLeft(ctx) {
 		return
 	}
 	calls := woc.actorCalls
@@ -129,6 +129,20 @@ func (woc *wfOperationCtx) finishWorkflowActors(ctx context.Context) {
 	woc.removeActorsFinalizer(ctx)
 }
 
+// finishWithoutActorsLeft removes the actors finalizer of the finished or
+// deleted workflow if none of its actors is left to delete or release, and
+// reports whether it did. It needs neither the runtime nor the execution
+// spec, so such a workflow never waits for either.
+func (woc *wfOperationCtx) finishWithoutActorsLeft(ctx context.Context) bool {
+	if len(woc.undeletedActorNames()) > 0 {
+		return false
+	}
+	woc.clearActorCheckpoints()
+	woc.log.Info(ctx, "No actor of the workflow is left, removing the actors finalizer")
+	woc.removeActorsFinalizer(ctx)
+	return true
+}
+
 // abandonFinishedWorkflowActors abandons the actors of the finished or
 // deleted workflow if it is annotated to, and reports whether it did. It
 // needs no execution spec, so operate calls it before resolving one.
@@ -145,9 +159,12 @@ func (woc *wfOperationCtx) abandonFinishedWorkflowActors(ctx context.Context) bo
 // finishWorkflowActorsWithoutSpec reports that the actors of the finished or
 // deleted workflow are not deleted, as its execution spec, which holds their
 // actorGC strategy, cannot be resolved: err says why. The finalizer stays,
-// and the Warning event names the abandon annotation.
+// and the Warning event names the abandon annotation, unless no actor is left.
 func (woc *wfOperationCtx) finishWorkflowActorsWithoutSpec(ctx context.Context, err error) {
 	if !hasActorsFinalizer(woc.wf) || (!woc.wf.Status.Fulfilled() && woc.wf.DeletionTimestamp == nil) {
+		return
+	}
+	if woc.finishWithoutActorsLeft(ctx) {
 		return
 	}
 	woc.actorCleanupBlocked(ctx, fmt.Sprintf("the workflow's spec cannot be resolved, so its actorGC strategy is unknown: %v", err))

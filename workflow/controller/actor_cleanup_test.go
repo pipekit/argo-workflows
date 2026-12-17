@@ -323,6 +323,60 @@ func TestActorCleanupWithoutExecSpec(t *testing.T) {
 	assert.Len(t, h.rt.Actors("default"), 1, "left in the runtime")
 }
 
+// A workflow whose actors are all gone loses its actors finalizer when it
+// completes, though the controller no longer has a runtime, or cannot resolve
+// the workflow's spec: there is nothing left to delete.
+func TestActorCleanupWithNoActorLeft(t *testing.T) {
+	for name, breakCleanup := range map[string]func(h *actorHarness){
+		"RuntimeRemoved": func(h *actorHarness) {
+			h.setRuntime(nil, ActorSettings{})
+			h.updateStored(func(wf *wfv1.Workflow) {
+				for id, node := range wf.Status.Nodes {
+					if node.Type == wfv1.NodeTypeSuspend {
+						node.Phase, node.FinishedAt = wfv1.NodeSucceeded, metav1.Now()
+						wf.Status.Nodes[id] = node
+					}
+				}
+			})
+		},
+		"NoExecSpec": func(h *actorHarness) {
+			h.updateStored(func(wf *wfv1.Workflow) {
+				wf.Spec.Arguments.Parameters = []wfv1.Parameter{{Name: "unset"}}
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, actorWorkflow(`
+  - name: main
+    steps:
+    - - name: lint
+        template: lint
+    - - name: approve
+        template: approve
+  - name: lint
+    actor:
+      image: `+actorImage+`
+      command: [true]
+  - name: approve
+    suspend: {}
+`))
+			h.runStep("lint")
+			h.reconcile()
+			require.Empty(t, h.rt.Actors("default"))
+			require.Contains(t, h.stored().Finalizers, common.FinalizerActors)
+			require.False(t, h.stored().Status.Fulfilled())
+			h.events()
+
+			breakCleanup(h)
+			h.reconcile()
+			h.reconcile()
+			require.True(t, h.stored().Status.Fulfilled())
+			assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+			assert.Empty(t, eventWithReason(h.events(), "ActorCleanupBlocked"))
+		})
+	}
+}
+
 // The last step's actor is deleted as it is when the workflow completes: a
 // snapshot of it would only be thrown away. Under actorGC Retain it is kept,
 // so it is suspended, and so is an actor that a step still to come uses.

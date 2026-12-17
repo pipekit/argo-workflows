@@ -139,6 +139,7 @@ An input artifact's path must be absolute, and must not be `/`, overlap `/argo-t
 
 An actor without a key is deleted when its step ends, whatever the strategy.
 A workflow is not deleted until its actors are deleted or released: the workflow controller adds the `workflows.argoproj.io/actors` finalizer and removes it once it is done with them.
+A finished workflow with no actor left loses the finalizer at once, even if `actors` is no longer in the configuration.
 If Agent Substrate is unreachable or answers a deletion with an error worth retrying, the finalizer stays, and the workflow controller logs a warning and tries again later, every 30 seconds while Agent Substrate is unreachable.
 If Agent Substrate refuses a deletion, `actors` is removed from the configuration, the workflow's namespace is now mapped to another atespace than the one its actors were created in, or the workflow's spec cannot be resolved, for example because the configuration now requires a `workflowTemplateRef` that the workflow does not have, the finalizer stays and the workflow also gets an `ActorCleanupBlocked` Warning event.
 
