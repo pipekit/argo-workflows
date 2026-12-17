@@ -1253,7 +1253,8 @@ func (woc *wfOperationCtx) actorNamesInUse() []string {
 // created for the node that never ran a step, and suspends a keyed one,
 // which records whether it crashed or has gone. A step ended while its task
 // was out, other than by its own result, had its task interrupted: its actor
-// is settled only after the grace period, so the task can stop. A keyed
+// is settled only once the executor has reported, or the grace period is over
+// (actorGraceLeft), so the task can stop. A keyed
 // actor is suspended only by the operation's last pass, unless an earlier
 // operation asked for it, so a step that runs next can take it over, and not
 // at all once the workflow has completed and finishWorkflowActors deletes it:

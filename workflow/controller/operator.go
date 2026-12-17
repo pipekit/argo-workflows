@@ -3012,8 +3012,9 @@ func (woc *wfOperationCtx) markWorkflowPhase(ctx context.Context, phase wfv1.Wor
 			}
 		}
 		woc.updated = true
-		// argo-agent stays while the workflow's actors are cleaned up, so
-		// an interrupted actor step gets its interrupt (finishWorkflowActors).
+		// argo-agent stays while the workflow's actors are cleaned up, so the
+		// executor of an actor step that hasn't stopped in its grace period can
+		// still get its interrupt (finishWorkflowActors).
 		if woc.hasTaskSetNodes() && !hasActorsFinalizer(woc.wf) {
 			woc.controller.PodController.DeletePod(ctx, woc.wf.Namespace, woc.getAgentPodName())
 		}
