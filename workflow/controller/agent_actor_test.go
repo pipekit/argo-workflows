@@ -18,6 +18,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
+	fakewfclientset "github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned/fake"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors/fake"
@@ -225,33 +226,11 @@ func TestActorAgentPodRecreatedWhileTaskOut(t *testing.T) {
 }
 
 // A step whose argo-agent pod fails for good, or can't be created again,
-// errors at once. Its command may still run in the actor, which is left
-// alone, even by a workflow that then completes, until the step reports or
-// its grace period is over.
+// errors at once. Its command may still run in the actor, so the actor is left
+// alone, and the workflow waits, until the step reports or its grace period is
+// over.
 func TestActorAgentPodLostWhileTaskOut(t *testing.T) {
-	lose := map[string]func(h *actorHarness){
-		"not created again": func(h *actorHarness) {
-			ctx := h.ctx()
-			client := h.controller.kubeclientset.(*kubefake.Clientset)
-			client.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-				return true, nil, apierr.NewForbidden(schema.GroupResource{Resource: "pods"}, "agent", errors.New("denied by policy"))
-			})
-			name := h.agentPod().Name
-			require.NoError(h.t, client.CoreV1().Pods("default").Delete(ctx, name, metav1.DeleteOptions{}))
-			waitForPodGone(ctx, h.t, h.woc, name)
-		},
-		"unexpected phase": func(h *actorHarness) {
-			ctx := h.ctx()
-			pod := h.agentPod().DeepCopy()
-			pod.Status.Phase = apiv1.PodUnknown
-			updated, err := h.controller.kubeclientset.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
-			require.NoError(h.t, err)
-			waitForInformer(ctx, h.controller.PodController.TestingPodInformer(), updated, func(obj any) bool {
-				return obj.(*apiv1.Pod).Status.Phase == apiv1.PodUnknown
-			})
-		},
-	}
-	for name, lose := range lose {
+	for name, lose := range agentPodLosses {
 		t.Run(name, func(t *testing.T) {
 			h := newActorHarness(t, keyedSteps)
 			create := h.dispatch("create")
@@ -263,10 +242,6 @@ func TestActorAgentPodLostWhileTaskOut(t *testing.T) {
 			lose(h)
 			for range 3 {
 				h.reconcile()
-				if h.stored().Status.Phase.Completed() {
-					// The test's informer follows no deletes.
-					h.uncacheResult(create.ID)
-				}
 			}
 			node := h.node("create")
 			assert.Equal(t, wfv1.NodeError, node.Phase)
@@ -287,4 +262,53 @@ func TestActorAgentPodLostWhileTaskOut(t *testing.T) {
 			assert.Empty(t, h.rt.Actors("default"), "then the actor is deleted")
 		})
 	}
+}
+
+// A step whose task is on offer when argo-agent's pod is lost has its task
+// withdrawn, and waits for nothing.
+func TestActorAgentPodLostWhileTaskOffered(t *testing.T) {
+	for name, lose := range agentPodLosses {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, keyedSteps)
+			create := h.dispatch("create")
+			require.NotNil(t, create.ActorTask)
+			require.True(t, h.offered(create.ID))
+
+			lose(h)
+			h.controller.wfclientset.(*fakewfclientset.Clientset).ClearActions()
+			h.reconcileOnce()
+			removed, read := h.withdrawals()
+			require.NotEqual(t, -1, removed)
+			assert.Less(t, removed, read, "it makes certain that argo-agent can't hand the task out")
+			node := h.node("create")
+			assert.Equal(t, wfv1.NodeError, node.Phase)
+			assert.Contains(t, node.Message, "agent pod")
+			assert.True(t, node.Fulfilled(), "its task was never handed out")
+			assert.False(t, h.offered(create.ID))
+		})
+	}
+}
+
+// agentPodLosses are the ways argo-agent's pod is lost for good.
+var agentPodLosses = map[string]func(h *actorHarness){
+	"not created again": func(h *actorHarness) {
+		ctx := h.ctx()
+		client := h.controller.kubeclientset.(*kubefake.Clientset)
+		client.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierr.NewForbidden(schema.GroupResource{Resource: "pods"}, "agent", errors.New("denied by policy"))
+		})
+		name := h.agentPod().Name
+		require.NoError(h.t, client.CoreV1().Pods("default").Delete(ctx, name, metav1.DeleteOptions{}))
+		waitForPodGone(ctx, h.t, h.woc, name)
+	},
+	"unexpected phase": func(h *actorHarness) {
+		ctx := h.ctx()
+		pod := h.agentPod().DeepCopy()
+		pod.Status.Phase = apiv1.PodUnknown
+		updated, err := h.controller.kubeclientset.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
+		require.NoError(h.t, err)
+		waitForInformer(ctx, h.controller.PodController.TestingPodInformer(), updated, func(obj any) bool {
+			return obj.(*apiv1.Pod).Status.Phase == apiv1.PodUnknown
+		})
+	},
 }
