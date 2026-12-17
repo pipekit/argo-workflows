@@ -13,6 +13,7 @@ import (
 	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -221,4 +222,69 @@ func TestActorAgentPodRecreatedWhileTaskOut(t *testing.T) {
 	h.reconcile()
 
 	assert.True(t, agentServesActors(h.agentPod()), "the replacement serves the actor whose task is out")
+}
+
+// A step whose argo-agent pod fails for good, or can't be created again,
+// errors at once. Its command may still run in the actor, which is left
+// alone, even by a workflow that then completes, until the step reports or
+// its grace period is over.
+func TestActorAgentPodLostWhileTaskOut(t *testing.T) {
+	lose := map[string]func(h *actorHarness){
+		"not created again": func(h *actorHarness) {
+			ctx := h.ctx()
+			client := h.controller.kubeclientset.(*kubefake.Clientset)
+			client.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierr.NewForbidden(schema.GroupResource{Resource: "pods"}, "agent", errors.New("denied by policy"))
+			})
+			name := h.agentPod().Name
+			require.NoError(h.t, client.CoreV1().Pods("default").Delete(ctx, name, metav1.DeleteOptions{}))
+			waitForPodGone(ctx, h.t, h.woc, name)
+		},
+		"unexpected phase": func(h *actorHarness) {
+			ctx := h.ctx()
+			pod := h.agentPod().DeepCopy()
+			pod.Status.Phase = apiv1.PodUnknown
+			updated, err := h.controller.kubeclientset.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
+			require.NoError(h.t, err)
+			waitForInformer(ctx, h.controller.PodController.TestingPodInformer(), updated, func(obj any) bool {
+				return obj.(*apiv1.Pod).Status.Phase == apiv1.PodUnknown
+			})
+		},
+	}
+	for name, lose := range lose {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, keyedSteps)
+			create := h.dispatch("create")
+			require.NotNil(t, create.ActorTask)
+			h.handOut(create.ID)
+			h.reconcile()
+			require.Equal(t, wfv1.NodeRunning, h.node("create").Phase)
+
+			lose(h)
+			for range 3 {
+				h.reconcile()
+				if h.stored().Status.Phase.Completed() {
+					// The test's informer follows no deletes.
+					h.uncacheResult(create.ID)
+				}
+			}
+			node := h.node("create")
+			assert.Equal(t, wfv1.NodeError, node.Phase)
+			assert.Contains(t, node.Message, "agent pod")
+			assert.False(t, h.offered(create.ID), "its task is interrupted")
+			assert.False(t, node.Fulfilled(), "it waits for the task's final result")
+			assert.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
+			status, err := h.rt.Status(h.ctx(), h.ref(create.ActorTask.ActorName))
+			require.NoError(t, err)
+			assert.Equal(t, actors.StateRunning, status.State, "the actor is left alone while its command runs")
+
+			h.complete(create.ID, wfv1.NodeFailed, "interrupted")
+			for range 3 {
+				h.reconcile()
+			}
+			assert.Equal(t, wfv1.NodeError, h.node("create").Phase, "the step keeps its phase")
+			assert.True(t, h.stored().Status.Phase.Completed())
+			assert.Empty(t, h.rt.Actors("default"), "then the actor is deleted")
+		})
+	}
 }

@@ -19,8 +19,9 @@ import (
 // activeDeadlineSeconds) and reports the step Failed with
 // common.DeadlineExceededMessage.
 //
-// On stop, terminate or the workflow deadline, and when a Pending step times
-// out just as its task is handed out, the controller does what it does for
+// On stop, terminate or the workflow deadline, when a Pending step times out
+// just as its task is handed out, and when argo-agent's pod fails for good or
+// can't be created, the controller does what it does for
 // pods: it ends the Actor node at once
 // (failNodesWithoutCreatedPodsAfterDeadlineOrShutdown, markTimeoutError),
 // keeping its phase and message, but waits for the task's final outputs.
@@ -86,8 +87,8 @@ func (woc *wfOperationCtx) claimActorTask(ctx context.Context, node *wfv1.NodeSt
 }
 
 // interruptActorNode ends the unended actor node with phase and message, as
-// stop, terminate, the workflow deadline or a timeout while Pending does, and
-// if its task is out leaves the node waiting for the task's final result. It
+// stop, terminate, the workflow deadline, a timeout while Pending or the loss
+// of argo-agent's pod does, and if its task is out leaves the node waiting for the task's final result. It
 // reports whether the task was out, or may be.
 func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.NodeStatus, phase wfv1.NodePhase, message string) bool {
 	if node.Phase.Completed() {

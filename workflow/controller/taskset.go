@@ -93,9 +93,16 @@ func (woc *wfOperationCtx) getDeleteTaskAndNodePatch(nodes wfv1.Nodes) (tasksPat
 	return
 }
 
+// markTaskSetNodesError ends the unended HTTP, plugin and actor nodes, which
+// have no agent pod, with err. An actor runs its task's command outside that
+// pod, so the task of an actor node is interrupted.
 func (woc *wfOperationCtx) markTaskSetNodesError(ctx context.Context, err error) {
 	for _, node := range woc.wf.Status.Nodes {
-		if node.IsTaskSetNode() && !taskSetNodeEnded(&node) {
+		switch {
+		case !node.IsTaskSetNode() || taskSetNodeEnded(&node):
+		case node.Type == wfv1.NodeTypeActor:
+			woc.interruptActorNode(ctx, &node, wfv1.NodeError, err.Error())
+		default:
 			woc.markNodeError(ctx, node.Name, err)
 		}
 	}
