@@ -19,11 +19,13 @@ import (
 // activeDeadlineSeconds) and reports the step Failed with
 // common.DeadlineExceededMessage.
 //
-// On stop, terminate or the workflow deadline the controller does what it
-// does for pods: it fails the Actor node at once
-// (failNodesWithoutCreatedPodsAfterDeadlineOrShutdown), keeping its phase and
-// message, but waits for the task's final outputs. Failing the node removes
-// its actorDispatch entry from the task set, which is the interrupt:
+// On stop, terminate or the workflow deadline, and when a Pending step times
+// out just as its task is handed out, the controller does what it does for
+// pods: it ends the Actor node at once
+// (failNodesWithoutCreatedPodsAfterDeadlineOrShutdown, markTimeoutError),
+// keeping its phase and message, but waits for the task's final outputs.
+// Ending the node removes its actorDispatch entry from the task set, which is
+// the interrupt:
 // argo-agent answers the task's control long-poll with 410, and the executor
 // stops the step within its grace period, and reports. Like a pod's node
 // until its wait container reports, a node whose task is out has a
@@ -35,7 +37,8 @@ import (
 // gone, so nothing reports; or when the backstop, the grace period plus
 // backstopSlack, passes (actorGraceLeft). It is counted from the node's
 // FinishedAt, so a controller restart doesn't change it. A task not handed
-// out has nothing to stop or report, so its node is fulfilled at once.
+// out, and now never to be (claimActorTask), has nothing to stop or report, so
+// its node is fulfilled at once.
 //
 // The actor stays busy as long, and only then is it settled as any ended
 // step's actor is, reverted to its checkpoint or suspended as the step left
@@ -51,37 +54,58 @@ func actorTaskHandedOut(node *wfv1.NodeStatus) bool {
 	return node.Type == wfv1.NodeTypeActor && node.ActorTask != nil && node.ActorTask.TaskResultUID != ""
 }
 
-// interruptActorNode fails the unended actor node with message, as stop,
-// terminate or the workflow deadline does, and if its task is out leaves the
-// node waiting for the task's final result.
-func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.NodeStatus, message string) {
-	if node.Phase.Completed() {
-		return
+// claimActorTask makes certain whether argo-agent has handed out the offered
+// task of the unended actor node, about to end with phase and message. Like
+// argo-agent, it claims the task by creating its result, so exactly one of
+// them has it: a task claimed here, with a complete result, is never handed
+// out, however late argo-agent learns that it left the task set. If the next
+// write of the workflow fails, the result ends the node the same way. It
+// returns the task's result if argo-agent's came first, and whether neither
+// could be made certain, so the task may be out.
+func (woc *wfOperationCtx) claimActorTask(ctx context.Context, node *wfv1.NodeStatus, phase wfv1.NodePhase, message string) (*wfv1.WorkflowTaskResult, bool) {
+	if result := woc.cachedActorResult(node); result != nil || node.ActorTask == nil || actorTaskHandedOut(node) {
+		return result, false
 	}
-	result, inDoubt := woc.cachedActorResult(node), false
-	if result == nil && node.ActorTask != nil && !actorTaskHandedOut(node) {
-		// The informer may lag behind argo-agent, which may have just handed
-		// the task out: its actor must then not be settled while it runs.
-		live, err := woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace).Get(ctx, node.ID, metav1.GetOptions{})
-		switch {
-		case err == nil:
-			result = live
-		case !apierr.IsNotFound(err):
-			inDoubt = true
-			woc.log.WithField("nodeID", node.ID).WithError(err).Warn(ctx, "Failed to read whether an interrupted actor step's task is out; waiting for its result as if it were")
+	results := woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace)
+	claim := common.NewTaskResult(woc.wf.Namespace, node.ID, woc.wf.Name, woc.wf.UID, woc.controller.Config.InstanceID)
+	claim.Labels[common.LabelKeyReportOutputsCompleted] = "true"
+	claim.Phase, claim.Message = phase, message
+	_, err := results.Create(ctx, claim, metav1.CreateOptions{})
+	if apierr.IsAlreadyExists(err) {
+		var live *wfv1.WorkflowTaskResult
+		if live, err = results.Get(ctx, node.ID, metav1.GetOptions{}); err == nil {
+			return live, false
 		}
 	}
+	if err == nil {
+		woc.actorTaskClaimed = true
+	} else {
+		woc.log.WithField("nodeID", node.ID).WithError(err).Warn(ctx, "Failed to claim the task of an actor step that ends; waiting for its result as if it were out")
+	}
+	return nil, err != nil
+}
+
+// interruptActorNode ends the unended actor node with phase and message, as
+// stop, terminate, the workflow deadline or a timeout while Pending does, and
+// if its task is out leaves the node waiting for the task's final result. It
+// reports whether the task was out, or may be.
+func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.NodeStatus, phase wfv1.NodePhase, message string) bool {
+	if node.Phase.Completed() {
+		return true
+	}
+	result, inDoubt := woc.claimActorTask(ctx, node, phase, message)
 	if result != nil {
 		// It may have come after this operation read the results: the step
 		// may have been handed out, or have ended, first.
 		woc.reconcileActorResult(ctx, result)
 		current, err := woc.wf.Status.Nodes.Get(node.ID)
 		if err != nil || current.Fulfilled() {
-			return
+			return true
 		}
 		node = current
 	}
-	if inDoubt || actorTaskHandedOut(node) {
+	out := inDoubt || actorTaskHandedOut(node)
+	if out {
 		interrupted := node.DeepCopy()
 		// A task that is out runs; markNodePhase lets only a Running node
 		// wait for a result.
@@ -92,7 +116,8 @@ func (woc *wfOperationCtx) interruptActorNode(ctx context.Context, node *wfv1.No
 		woc.requeueAfter(woc.actorGraceLeft(interrupted))
 		woc.log.WithFields(logging.Fields{"nodeID": node.ID, "message": message}).Info(ctx, "Interrupted an actor step; waiting for its final result")
 	}
-	woc.markNodePhase(ctx, node.Name, wfv1.NodeFailed, message)
+	woc.markNodePhase(ctx, node.Name, phase, message)
+	return out
 }
 
 // actorNodeInterrupted reports whether the actor node has failed and waits

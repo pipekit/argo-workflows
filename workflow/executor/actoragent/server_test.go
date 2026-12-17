@@ -426,6 +426,18 @@ func TestHandOut(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, resp.status)
 }
 
+// TestTaskClaimedByControllerNotHandedOut checks that a task whose result the
+// controller created first, complete, to end its step, is not handed out while
+// argo-agent's caches have neither that result nor the task's removal.
+func TestTaskClaimedByControllerNotHandedOut(t *testing.T) {
+	h := newHarness(t, taskSet(map[string]string{"wf-1": "a-1"}), existingResult("wf-1", true))
+	require.NoError(t, h.server.store.results.GetStore().Delete(existingResult("wf-1", true)))
+	require.Equal(t, []string{"wf-1"}, h.server.offers(identity{atespace: testAtespace, name: "a-1"}))
+	task, resp := h.nextTask("a-1", 100*time.Millisecond)
+	assert.Nil(t, task)
+	assert.Equal(t, http.StatusNoContent, resp.status, resp.body)
+}
+
 // TestScopeChecked checks that a task is handed only to the actor of its
 // name in the scope it was dispatched to, and only that actor may write its
 // result.

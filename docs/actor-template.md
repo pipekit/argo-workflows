@@ -446,6 +446,12 @@ Every key is described in the [`workflow-controller-configmap` reference](workfl
           - argo-agents
         verbs:
           - get
+      - apiGroups:
+          - argoproj.io
+        resources:
+          - workflowtaskresults
+        verbs:
+          - create
     ---
     apiVersion: rbac.authorization.k8s.io/v1
     kind: RoleBinding
@@ -463,7 +469,7 @@ Every key is described in the [`workflow-controller-configmap` reference](workfl
     ```
 
     Replace `team-a` with the namespace, and the RoleBinding's subject with the workflow controller's ServiceAccount if it is not `argo` in the namespace `argo`.
-    Actors reach argo-agent through the headless Service `argo-agents`, and the Role lets the workflow controller check that the Service exists.
+    Actors reach argo-agent through the headless Service `argo-agents`, and the Role lets the workflow controller check that the Service exists, and create the WorkflowTaskResult that keeps argo-agent from handing out the task of a step that has just ended.
     The manifest is the same for a cluster install and a namespace install.
     If the Service is missing, or the workflow controller may not read it, actor steps fail at once and say which.
     Once the workflow controller has found the Service, it does not check it again for five minutes.
@@ -583,7 +589,8 @@ An actor stays on the worker pool it was created on: the annotation of a later s
 
 ### RBAC
 
-* The workflow controller needs `get` on the Service `argo-agents` in each namespace that runs actor steps, which the manifest in [Configuring Agent Substrate](#configuring-agent-substrate) grants and the install manifests do not.
+* The workflow controller needs `get` on the Service `argo-agents` in each namespace that runs actor steps, and `create` on WorkflowTaskResults there, which the manifest in [Configuring Agent Substrate](#configuring-agent-substrate) grants and the install manifests do not.
+  Without the second, a step that is stopped or times out before argo-agent has handed it out waits 60 seconds, as if it were running.
   It needs `create` on Events in the workflow namespaces and in its own namespace, which the install manifests grant.
   It also needs `patch` on `workflowtasksets/status`, which they grant too: without it, a finished step's entry is not removed from the WorkflowTaskSet, and a retry stays `Pending`.
 * argo-agent runs as the workflow's ServiceAccount, which needs the [agent role](https://github.com/argoproj/argo-workflows/blob/main/manifests/quick-start/base/agent-role.yaml): `get`, `list` and `watch` on WorkflowTaskSets, `create`, `get`, `list`, `watch` and `patch` on WorkflowTaskResults, and `get` on every Secret that holds S3 access keys or a session token for an artifact of an actor step.
@@ -710,6 +717,6 @@ Scale:
 
 Install:
 
-* Each namespace that runs actor steps needs the headless Service `argo-agents`, and a Role that lets the workflow controller `get` it: see [Configuring Agent Substrate](#configuring-agent-substrate).
+* Each namespace that runs actor steps needs the headless Service `argo-agents`, and a Role for the workflow controller: see [Configuring Agent Substrate](#configuring-agent-substrate).
 * The workflow controller needs `patch` on `workflowtasksets/status`, which the install manifests grant.
 * A CronWorkflow with actor steps is accepted when no runtime is configured; each run then fails.

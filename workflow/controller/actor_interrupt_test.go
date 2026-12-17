@@ -482,21 +482,24 @@ func TestActorStopBeforeResultIsCached(t *testing.T) {
 	assert.Equal(t, actors.StateRunning, status.State, "the actor is not suspended while its command runs")
 }
 
-// When it cannot be read whether an interrupted step's task is out, the step
+// When it cannot be made certain whether an interrupted step's task is out, the step
 // waits as if it were, for the grace period at most.
 func TestActorStopResultUnreadable(t *testing.T) {
-	failGets := func(h *actorHarness) *int {
-		gets := new(int)
-		h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("get", "workflowtaskresults", func(k8stesting.Action) (bool, runtime.Object, error) {
-			*gets++
-			return true, nil, apierr.NewServerTimeout(schema.GroupResource{}, "get", 1)
+	failCalls := func(h *actorHarness) *int {
+		calls := new(int)
+		h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("*", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if verb := action.GetVerb(); verb != "create" && verb != "get" {
+				return false, nil, nil
+			}
+			*calls++
+			return true, nil, apierr.NewServerTimeout(schema.GroupResource{}, action.GetVerb(), 1)
 		})
-		return gets
+		return calls
 	}
 	t.Run("Waits", func(t *testing.T) {
 		h := newActorHarness(t, unstarted(keyedSteps))
 		h.dispatch("create")
-		failGets(h)
+		failCalls(h)
 		h.shutdown(wfv1.ShutdownStrategyStop)
 		h.reconcile()
 		h.reconcile()
@@ -525,7 +528,7 @@ func TestActorStopResultUnreadable(t *testing.T) {
 	t.Run("GraceOver", func(t *testing.T) {
 		h := newActorHarness(t, unstarted(keyedSteps), noGrace)
 		h.dispatch("create")
-		failGets(h)
+		failCalls(h)
 		h.shutdown(wfv1.ShutdownStrategyStop)
 		for range 3 {
 			h.reconcile()
@@ -538,10 +541,157 @@ func TestActorStopResultUnreadable(t *testing.T) {
 		create := h.dispatch("create")
 		h.handOut(create.ID)
 		h.reconcile()
-		gets := failGets(h)
+		calls := failCalls(h)
 		h.shutdown(wfv1.ShutdownStrategyStop)
 		h.reconcile()
 		assert.Equal(t, wfv1.NodeFailed, h.node("create").Phase)
-		assert.Zero(t, *gets, "the API server is asked only when neither the node nor the cache says the task is out")
+		assert.Zero(t, *calls, "the API server is asked only when neither the node nor the cache says the task is out")
 	})
+}
+
+// handOutLate is argo-agent handing the task out with a cache that still
+// offers it, after the controller ended its step. It reports whether the task
+// went out, which the task's result, created or already there, decides.
+func (h *actorHarness) handOutLate(nodeID string) bool {
+	h.t.Helper()
+	results := h.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(h.wf.Namespace)
+	_, err := results.Create(h.ctx(), common.NewTaskResult(h.wf.Namespace, nodeID, h.wf.Name, h.wf.UID, ""), metav1.CreateOptions{})
+	if err == nil {
+		return true
+	}
+	require.True(h.t, apierr.IsAlreadyExists(err), err)
+	live, err := results.Get(h.ctx(), nodeID, metav1.GetOptions{})
+	require.NoError(h.t, err)
+	return !outputsFinalized(live)
+}
+
+// endedSteps runs create, whose ending the tests look at, beside other, which
+// keeps the workflow running.
+var endedSteps = unstarted(actorWorkflow(`
+  - name: main
+    steps:
+    - - name: create
+        template: create
+      - name: other
+        template: other
+  - name: create
+    pendingTimeout: 1h
+    actor: {key: s, image: "` + actorImage + `", command: ["true"]}
+  - name: other
+    actor: {key: t, image: "` + actorImage + `", command: ["true"]}
+`))
+
+// expire makes the node of display name name have started two hours ago.
+func (h *actorHarness) expire(name string) {
+	h.t.Helper()
+	id := h.node(name).ID
+	h.updateStored(func(wf *wfv1.Workflow) {
+		node := wf.Status.Nodes[id]
+		node.StartedAt = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+		wf.Status.Nodes[id] = node
+	})
+}
+
+// endings are the ways the controller ends a step whose task is offered and
+// not known to be handed out.
+var endings = map[string]func(*actorHarness){
+	"Stop":           func(h *actorHarness) { h.shutdown(wfv1.ShutdownStrategyStop) },
+	"PendingTimeout": func(h *actorHarness) { h.expire("create") },
+}
+
+// Once the controller has ended a step as never handed out, argo-agent does
+// not hand its task out, however late it learns that the task is gone: its
+// keyed actor is suspended, or runs the next step.
+func TestActorTaskNotHandedOutAfterStepEnded(t *testing.T) {
+	for name, end := range endings {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, endedSteps)
+			create := h.dispatch("create")
+			require.NotNil(t, create.ActorTask, create.Message)
+			h.handOut(h.dispatch("other").ID)
+			end(h)
+			h.reconcileOnce()
+			create = h.node("create")
+			require.Equal(t, wfv1.NodeFailed, create.Phase)
+			require.True(t, create.Fulfilled(), "nothing to wait for")
+			require.Equal(t, wfv1.WorkflowRunning, h.stored().Status.Phase)
+			assert.False(t, h.handOutLate(create.ID), "the controller and argo-agent can't both have the task")
+		})
+	}
+}
+
+// A step past its pendingTimeout just as argo-agent handed its task out, before
+// the informer delivered the result, waits for the task to stop, and keeps its
+// actor, as a stopped one does (TestActorStopBeforeResultIsCached).
+func TestActorPendingTimeoutBeforeResultIsCached(t *testing.T) {
+	h := newActorHarness(t, endedSteps)
+	create := h.dispatch("create")
+	require.NotNil(t, create.ActorTask, create.Message)
+	h.handOut(create.ID)
+	h.uncacheResult(create.ID)
+	h.expire("create")
+	h.reconcile()
+	h.reconcile()
+	create = h.node("create")
+	assert.Equal(t, wfv1.NodeFailed, create.Phase)
+	assert.Equal(t, ErrTimeout.Error(), create.Message)
+	assert.False(t, create.Fulfilled(), "it waits for the task's final result")
+	assert.False(t, h.offered(create.ID), "the task is interrupted")
+	status, err := h.rt.Status(h.ctx(), h.ref(create.ActorTask.ActorName))
+	require.NoError(t, err)
+	assert.Equal(t, actors.StateRunning, status.State)
+
+	h.complete(create.ID, wfv1.NodeFailed, "interrupted")
+	h.reconcile()
+	assert.True(t, h.node("create").Fulfilled())
+}
+
+// If the workflow's write fails after the controller claimed an ended step's
+// task, the claim ends the step the same way in the next operation.
+func TestActorTaskClaimSurvivesFailedWrite(t *testing.T) {
+	h := newActorHarness(t, endedSteps)
+	h.dispatch("create")
+	h.handOut(h.dispatch("other").ID)
+	before := h.stored()
+	h.expire("create")
+	h.reconcileOnce()
+	h.updateStored(func(wf *wfv1.Workflow) { wf.Status = before.Status })
+	h.reconcileOnce()
+	create := h.node("create")
+	assert.Equal(t, wfv1.NodeFailed, create.Phase)
+	assert.Equal(t, ErrTimeout.Error(), create.Message)
+	assert.True(t, create.Fulfilled())
+}
+
+// A workflow that completes as the controller claims a task deletes the claim,
+// which a consistent list finds: left over, it would end the step at once when
+// the workflow is retried.
+func TestActorTaskClaimDeletedOnCompletion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		handedOut bool
+		want      string
+	}{
+		"Claimed":   {false, ""},
+		"HandedOut": {true, "0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newActorHarness(t, unstarted(keyedSteps))
+			create := h.dispatch("create")
+			require.NotNil(t, create.ActorTask, create.Message)
+			var versions []string
+			h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("delete-collection", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				versions = append(versions, action.(k8stesting.DeleteCollectionActionImpl).ListOptions.ResourceVersion)
+				return false, nil, nil
+			})
+			if tc.handedOut {
+				h.handOut(create.ID)
+				h.complete(create.ID, wfv1.NodeFailed, "failed")
+			} else {
+				h.shutdown(wfv1.ShutdownStrategyStop)
+			}
+			h.reconcileOnce()
+			require.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
+			assert.Equal(t, []string{tc.want}, versions)
+		})
+	}
 }

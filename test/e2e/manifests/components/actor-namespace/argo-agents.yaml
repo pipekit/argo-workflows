@@ -1,5 +1,6 @@
 # The headless Service through which actors reach argo-agent, and the workflow
-# controller's permission to check that it exists.
+# controller's permissions to check that it exists, and to claim the task of a
+# step that ends before argo-agent has handed it out.
 apiVersion: v1
 kind: Service
 metadata:
@@ -31,6 +32,12 @@ rules:
       - argo-agents
     verbs:
       - get
+  - apiGroups:
+      - argoproj.io
+    resources:
+      - workflowtaskresults
+    verbs:
+      - create
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

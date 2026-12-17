@@ -153,6 +153,9 @@ type wfOperationCtx struct {
 	// then exist, and serve actors as it says, although no task is offered
 	// yet.
 	actorAgent *actors.AgentInfo
+	// actorTaskClaimed is set when this operation created the result of an
+	// actor step's task, to end the step before argo-agent hands it out.
+	actorTaskClaimed bool
 	// deferredActorSteps are the new actor nodes that start using their
 	// actors once this operation has linked them into the node graph.
 	deferredActorSteps []deferredActorStep
@@ -1061,16 +1064,21 @@ func (woc *wfOperationCtx) checkTaskResultsInProgress(ctx context.Context) bool 
 
 func (woc *wfOperationCtx) deleteTaskResults(ctx context.Context) error {
 	deletePropagationBackground := metav1.DeletePropagationBackground
+	// DeleteCollection does a "list" operation to get the resources to delete, which by default does a strongly consistent read of the most recent version.
+	// This can be slow for Kubernetes versions before 1.34, so we set resourceVersion=0 to relax consistency and tell the k8s API to return any resource version.
+	// It's possible for this to miss some resources, but those should be GC'd when the parent workflow is deleted.
+	resourceVersion := "0"
+	if woc.actorTaskClaimed {
+		// A claim made moments ago must not be missed: it would end its step at once if the workflow is retried.
+		resourceVersion = ""
+	}
 	return woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace).
 		DeleteCollection(
 			ctx,
 			metav1.DeleteOptions{PropagationPolicy: &deletePropagationBackground},
 			metav1.ListOptions{
-				LabelSelector: common.LabelKeyWorkflow + "=" + woc.wf.Name,
-				// DeleteCollection does a "list" operation to get the resources to delete, which by default does a strongly consistent read of the most recent version.
-				// This can be slow for Kubernetes versions before 1.34, so we set resourceVersion=0 to relax consistency and tell the k8s API to return any resource version.
-				// It's possible for this to miss some resources, but those should be GC'd when the parent workflow is deleted.
-				ResourceVersion: "0",
+				LabelSelector:   common.LabelKeyWorkflow + "=" + woc.wf.Name,
+				ResourceVersion: resourceVersion,
 			},
 		)
 }
@@ -1671,7 +1679,7 @@ func (woc *wfOperationCtx) failNodesWithoutCreatedPodsAfterDeadlineOrShutdown(ct
 			if node.IsActiveSuspendNode() || node.IsTaskSetNode() {
 				message := fmt.Sprintf("Stopped with strategy '%s'", woc.GetShutdownStrategy())
 				if node.Type == wfv1.NodeTypeActor {
-					woc.interruptActorNode(ctx, &node, message)
+					woc.interruptActorNode(ctx, &node, wfv1.NodeFailed, message)
 					continue
 				}
 				woc.markNodePhase(ctx, node.Name, wfv1.NodeFailed, message)
@@ -1706,7 +1714,7 @@ func (woc *wfOperationCtx) failNodesWithoutCreatedPodsAfterDeadlineOrShutdown(ct
 		deadlineExceeded := woc.workflowDeadlineExceeded()
 		if deadlineExceeded && !node.IsPartOfExitHandler(ctx, nodes) && (node.Phase == wfv1.NodePending || node.IsActiveSuspendNode() || node.Type == wfv1.NodeTypeActor) {
 			if node.Type == wfv1.NodeTypeActor {
-				woc.interruptActorNode(ctx, &node, common.DeadlineExceededMessage)
+				woc.interruptActorNode(ctx, &node, wfv1.NodeFailed, common.DeadlineExceededMessage)
 				continue
 			}
 			woc.markNodePhase(ctx, node.Name, wfv1.NodeFailed, common.DeadlineExceededMessage)
