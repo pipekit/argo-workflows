@@ -1065,8 +1065,9 @@ func (woc *wfOperationCtx) deleteTaskResults(ctx context.Context) error {
 	// This can be slow for Kubernetes versions before 1.34, so we set resourceVersion=0 to relax consistency and tell the k8s API to return any resource version.
 	// It's possible for this to miss some resources, but those should be GC'd when the parent workflow is deleted.
 	resourceVersion := "0"
-	if len(woc.wf.Status.Actors) > 0 {
-		// argo-agent may have created an actor step's result moments ago. If it were missed, it would end the step at once when the workflow is retried.
+	// The nodes say so, not status.actors: the record of an actor without a key is dropped once the actor is deleted.
+	if woc.wf.Status.Nodes.Any(func(n wfv1.NodeStatus) bool { return n.Type == wfv1.NodeTypeActor }) {
+		// argo-agent may have completed an actor step's result moments ago. If it were missed, it would end the step at once when the workflow is retried.
 		resourceVersion = ""
 	}
 	return woc.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskResults(woc.wf.Namespace).

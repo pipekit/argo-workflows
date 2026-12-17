@@ -726,24 +726,28 @@ func TestActorPendingTimeoutBeforeResultIsCached(t *testing.T) {
 // happened rather than wait for a task that can't be offered again.
 func TestActorTaskTakenBackThenFailedWrite(t *testing.T) {
 	for name, tc := range map[string]struct {
-		end     func(*actorHarness)
-		again   bool
-		message string
+		end, undo func(*actorHarness)
+		message   string
 	}{
-		"Stop":           {end: endings["Stop"], again: true, message: "Stopped with strategy 'Stop'"},
-		"PendingTimeout": {end: endings["PendingTimeout"], again: true, message: ErrTimeout.Error()},
-		"NoLongerEnded":  {end: endings["PendingTimeout"], message: "the step's task was taken back before its actor received it"},
+		"Stop":           {end: endings["Stop"], message: "Stopped with strategy 'Stop'"},
+		"PendingTimeout": {end: endings["PendingTimeout"], message: ErrTimeout.Error()},
+		"NoLongerEnded": {
+			end:     func(h *actorHarness) { h.setAgentPodPhase(apiv1.PodUnknown) },
+			undo:    func(h *actorHarness) { h.setAgentPodPhase(apiv1.PodRunning) },
+			message: "the step's task was taken back before its actor received it",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newActorHarness(t, endedSteps)
 			create := h.dispatch("create")
 			h.handOut(h.dispatch("other").ID)
-			before := h.stored()
 			tc.end(h)
-			if tc.again {
-				before = h.stored()
-			}
+			before := h.stored()
 			h.reconcileOnce()
+			require.True(t, h.node("create").Phase.Completed())
+			if tc.undo != nil {
+				tc.undo(h)
+			}
 			h.updateStored(func(wf *wfv1.Workflow) { wf.Status = before.Status })
 			require.Equal(t, wfv1.NodePending, h.node("create").Phase, "the write failed")
 			h.writeResult(create.ID, true, wfv1.NodeResult{Message: "the controller took the task back before its actor received it"})
@@ -788,24 +792,62 @@ func TestActorTaskNotOfferedAgainInSameOperation(t *testing.T) {
 	require.False(t, h.offered(create.ID))
 	h.woc.taskSetReconciliation(h.ctx())
 	assert.False(t, h.offered(create.ID))
+	assert.NotContains(t, h.taskSet().Spec.Tasks, create.ID)
 	assert.Contains(t, h.taskSet().Spec.Tasks, h.node("other").ID, "the other tasks stay on offer")
 }
 
 // The results of a completed workflow's actor steps are deleted from a
-// consistent list: one created moments ago and left over would end its step at
-// once when the workflow is retried.
+// consistent list: a completed one that was missed would end its step at once
+// when the workflow is retried. Those of a workflow without actors are not, as
+// that list can be slow.
 func TestActorTaskResultsDeletedConsistently(t *testing.T) {
-	h := newActorHarness(t, unstarted(keyedSteps))
-	h.dispatch("create")
-	var versions []string
-	h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("delete-collection", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		versions = append(versions, action.(k8stesting.DeleteCollectionActionImpl).ListOptions.ResourceVersion)
-		return false, nil, nil
-	})
-	h.shutdown(wfv1.ShutdownStrategyStop)
-	h.reconcileOnce()
-	require.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
-	assert.Equal(t, []string{""}, versions)
+	waitSteps := func(first string) string {
+		return unstarted(actorWorkflow(`
+  - name: main
+    steps:
+    - - name: first
+        template: ` + first + `
+    - - name: wait
+        template: wait
+  - name: wait
+    suspend: {}
+  - name: noop
+    suspend: {duration: "0"}
+  - name: keyed
+    actor: {key: s, image: "` + actorImage + `", command: ["true"]}
+  - name: own
+    actor: {image: "` + actorImage + `", command: ["true"]}
+`))
+	}
+	for first, tc := range map[string]struct {
+		version string
+		actors  int
+	}{
+		"keyed": {version: "", actors: 1},
+		"own":   {version: "", actors: 0},
+		"noop":  {version: "0", actors: 0},
+	} {
+		t.Run(first, func(t *testing.T) {
+			h := newActorHarness(t, waitSteps(first))
+			if first != "noop" {
+				require.Equal(t, wfv1.NodeSucceeded, h.runStep("first").Phase)
+			}
+			for range 4 {
+				h.reconcile()
+			}
+			require.NotNil(t, h.stored().Status.Nodes.FindByDisplayName("wait"))
+			require.Len(t, h.stored().Status.Actors, tc.actors)
+			var versions []string
+			h.controller.wfclientset.(*fakewfclientset.Clientset).PrependReactor("delete-collection", "workflowtaskresults", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				versions = append(versions, action.(k8stesting.DeleteCollectionActionImpl).ListOptions.ResourceVersion)
+				return false, nil, nil
+			})
+			h.shutdown(wfv1.ShutdownStrategyStop)
+			h.reconcileOnce()
+			require.Equal(t, wfv1.WorkflowFailed, h.stored().Status.Phase)
+			assert.Equal(t, []string{tc.version}, versions)
+		})
+	}
 }
 
 // If the workflow's write fails after the controller withdrew an ended step's
@@ -814,10 +856,11 @@ func TestActorTaskOfferedAgainAfterFailedWrite(t *testing.T) {
 	h := newActorHarness(t, endedSteps)
 	create := h.dispatch("create")
 	h.handOut(h.dispatch("other").ID)
+	h.setAgentPodPhase(apiv1.PodUnknown)
 	before := h.stored()
-	h.expireCreate()
 	h.reconcileOnce()
 	require.False(t, h.offered(create.ID))
+	h.setAgentPodPhase(apiv1.PodRunning)
 	h.updateStored(func(wf *wfv1.Workflow) { wf.Status = before.Status })
 	h.reconcileOnce()
 	assert.True(t, h.offered(create.ID))

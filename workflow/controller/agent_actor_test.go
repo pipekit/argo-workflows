@@ -302,13 +302,19 @@ var agentPodLosses = map[string]func(h *actorHarness){
 		waitForPodGone(ctx, h.t, h.woc, name)
 	},
 	"unexpected phase": func(h *actorHarness) {
-		ctx := h.ctx()
-		pod := h.agentPod().DeepCopy()
-		pod.Status.Phase = apiv1.PodUnknown
-		updated, err := h.controller.kubeclientset.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
-		require.NoError(h.t, err)
-		waitForInformer(ctx, h.controller.PodController.TestingPodInformer(), updated, func(obj any) bool {
-			return obj.(*apiv1.Pod).Status.Phase == apiv1.PodUnknown
-		})
+		h.setAgentPodPhase(apiv1.PodUnknown)
 	},
+}
+
+// setAgentPodPhase gives argo-agent's pod the phase.
+func (h *actorHarness) setAgentPodPhase(phase apiv1.PodPhase) {
+	h.t.Helper()
+	ctx := h.ctx()
+	pod := h.agentPod().DeepCopy()
+	pod.Status.Phase = phase
+	updated, err := h.controller.kubeclientset.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
+	require.NoError(h.t, err)
+	waitForInformer(ctx, h.controller.PodController.TestingPodInformer(), updated, func(obj any) bool {
+		return obj.(*apiv1.Pod).Status.Phase == phase
+	})
 }
