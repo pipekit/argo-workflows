@@ -11,6 +11,7 @@ import (
 
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v4/util/logging"
+	"github.com/argoproj/argo-workflows/v4/workflow/common"
 )
 
 // actorInput loads one input artifact of an actor's task to its path. The
@@ -139,8 +140,8 @@ func (in *actorInput) discard(ctx context.Context) {
 
 // holds reports whether path is dir or beneath it.
 func holds(dir, path string) bool {
-	rel, err := filepath.Rel(dir, path)
-	return err == nil && filepath.IsLocal(rel)
+	_, ok := common.RelWithin(dir, path)
+	return ok
 }
 
 // resolved is p with its symbolic links resolved, or p itself if it can't
