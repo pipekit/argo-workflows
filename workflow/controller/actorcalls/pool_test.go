@@ -1,6 +1,7 @@
 package actorcalls
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -213,4 +214,30 @@ func TestActorPoolStopReturnsDroppedCalls(t *testing.T) {
 	assert.Equal(t, []string{"default/returned"}, queued())
 	assert.Len(t, inner.Calls(), made)
 	assert.Empty(t, pool.Stop(), "stopping again drops nothing")
+}
+
+// panicRuntime is a runtime whose Start panics.
+type panicRuntime struct{ actors.Runtime }
+
+func (panicRuntime) Start(context.Context, actors.StartRequest) (actors.StartResult, error) {
+	panic("a bug in the runtime")
+}
+
+// A call that panics fails, with an error that is not retried, and leaves
+// every goroutine of the pool running.
+func TestActorPoolCallPanics(t *testing.T) {
+	rt := fake.New()
+	rt.AddNamespace("default", "argo-default")
+	pool, queued := newTestActorPool(t, panicRuntime{rt}, testingclock.NewFakeClock(time.Now()))
+	calls := NewCaller(pool, "default/wf")
+	for i := range PoolSize + 1 {
+		start := actors.StartRequest{Actor: actors.ActorRef{Namespace: "default", Scope: "argo-default", Name: fmt.Sprintf("a%d", i)}, Image: actorImage}
+		_, err := calls.Start("node", start)
+		require.True(t, IsPending(err), err)
+		waitPoolIdle(t, pool)
+		_, err = calls.Start("node", start)
+		require.EqualError(t, err, "the actor runtime call panicked: a bug in the runtime")
+		assert.False(t, actors.IsTransient(err))
+	}
+	require.Eventually(t, func() bool { return len(queued()) == PoolSize+1 }, 10*time.Second, time.Millisecond, "the workflow is queued as for any other call")
 }

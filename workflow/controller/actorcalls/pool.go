@@ -29,12 +29,15 @@ package actorcalls
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/argoproj/argo-workflows/v4/util/logging"
 	"github.com/argoproj/argo-workflows/v4/workflow/actors"
 )
 
@@ -241,7 +244,7 @@ func (p *Pool) work(ctx context.Context) {
 			// Opened since the call was queued.
 			err = refusal
 		} else {
-			value, err = c.call(ctx, p.rt)
+			value, err = p.make(ctx, c)
 			p.breaker.Record(c.probe, err, p.now())
 		}
 
@@ -254,6 +257,19 @@ func (p *Pool) work(ctx context.Context) {
 		p.mu.Unlock()
 		p.requeue(c.wfKey)
 	}
+}
+
+// make makes the call c. If it panics, that is its error, so only the step or
+// cleanup it is for fails: nothing else recovers a panic in the pool's
+// goroutines, and it would end the workflow controller.
+func (p *Pool) make(ctx context.Context, c *request) (value any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logging.RequireLoggerFromContext(ctx).WithFields(logging.Fields{"workflow": c.wfKey, "call": c.id, "r": r, "stack": string(debug.Stack())}).Error(ctx, "Recovered from panic in an actor runtime call")
+			value, err = nil, fmt.Errorf("the actor runtime call panicked: %v", r)
+		}
+	}()
+	return c.call(ctx, p.rt)
 }
 
 // Caller makes the runtime calls of one workflow operation, made through
