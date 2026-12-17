@@ -180,9 +180,17 @@ func (woc *wfOperationCtx) createAgentPod(ctx context.Context) (*apiv1.Pod, erro
 		return nil, fmt.Errorf("failed to get pod from informer store: %w", err)
 	}
 	if pod != nil {
-		// A running agent pod is never replaced: that would run its HTTP and
-		// plugin tasks again.
-		return pod, nil
+		if woc.actorAgent == nil || agentServesActors(pod) || woc.agentTaskRunning() {
+			return pod, nil
+		}
+		// An actor step waits for an agent that serves actors, which an HTTP
+		// or plugin step's does not if anyTemplate, below, missed the actor
+		// template: validation stores neither a hook's templateRef nor one
+		// with a variable in it. The actor step looks again soon, and then
+		// creates the replacement.
+		log.Info(ctx, "Deleting the agent pod to replace it with one that serves actors")
+		woc.controller.PodController.DeletePodByUID(ctx, pod.Namespace, pod.Name, string(pod.UID))
+		return nil, nil
 	}
 
 	if woc.actorAgent == nil && woc.anyTemplate(util.HoldsActorTemplate) {
@@ -467,6 +475,16 @@ const (
 // agentServesActors reports whether the agent pod was made to serve actors.
 func agentServesActors(pod *apiv1.Pod) bool {
 	return pod.Labels[common.LabelKeyActorAgent] == "true"
+}
+
+// agentTaskRunning reports whether the agent may be running an HTTP or plugin
+// task, which replacing it would run again. A node that waits for a lock has no
+// task yet, and an actor step that waits for the agent may hold that lock.
+func (woc *wfOperationCtx) agentTaskRunning() bool {
+	return woc.wf.Status.Nodes.Any(func(node wfv1.NodeStatus) bool {
+		return node.IsTaskSetNode() && node.Type != wfv1.NodeTypeActor && !taskSetNodeEnded(&node) &&
+			(node.SynchronizationStatus == nil || node.SynchronizationStatus.Waiting == "")
+	})
 }
 
 // anyTemplate reports whether pred is true of a template of the workflow, of

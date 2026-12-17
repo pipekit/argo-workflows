@@ -679,11 +679,6 @@ func (woc *wfOperationCtx) startActorStep(ctx context.Context, node *wfv1.NodeSt
 	}
 
 	woc.actorAgent = &info
-	if pod, podErr := woc.controller.PodController.GetPod(woc.wf.Namespace, woc.getAgentPodName()); podErr == nil && pod != nil && !agentServesActors(pod) {
-		// It is replaced only once Failed, so a running one would keep
-		// serving the HTTP and plugin tasks it has.
-		return woc.errorActorNode(ctx, node, "the workflow's argo-agent does not serve actors: when an HTTP or plugin step created it, actor templates were not available in the namespace, or the workflow reached this actor template only through a hook's templateRef or a templateRef with a variable in it"), nil
-	}
 	req, refusal := woc.actorStartRequest(rec, a, tmpl, info)
 	if refusal != "" {
 		return woc.errorActorNode(ctx, node, refusal), nil
@@ -948,11 +943,15 @@ func (woc *wfOperationCtx) ensureActorAgentService(ctx context.Context) (string,
 // agentReady reports whether the workflow's argo-agent pod is running and
 // ready, as an actor is resumed only then: its executor calls
 // argo-agent at once. If not, it returns why the pod is waiting, if it says:
-// an init container's waiting reason first, as argo-agent's pod has one.
+// an init container's waiting reason first, as argo-agent's pod has one. A pod
+// that does not serve actors is never ready: createAgentPod replaces it.
 func (woc *wfOperationCtx) agentReady() (bool, string) {
 	pod, err := woc.controller.PodController.GetPod(woc.wf.Namespace, woc.getAgentPodName())
 	if err != nil || pod == nil {
 		return false, ""
+	}
+	if !agentServesActors(pod) {
+		return false, "the running one does not serve actors, and is replaced once no HTTP or plugin step is running"
 	}
 	if pod.Status.Phase == apiv1.PodRunning && podutils.IsPodReady(pod) {
 		return true, ""

@@ -13,7 +13,6 @@ import (
 	apierr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -183,8 +182,7 @@ func TestActorAgentServiceCached(t *testing.T) {
 }
 
 // An agent pod made while actor templates were not available does not serve
-// actors. It is not replaced, as that would run its HTTP and plugin tasks
-// again, so the actor step errors.
+// actors, so it is replaced once an actor step needs it.
 func TestActorAgentPodNotServingActors(t *testing.T) {
 	h := newActorHarness(t, keyedSteps)
 	ctx := h.ctx()
@@ -201,10 +199,9 @@ func TestActorAgentPodNotServingActors(t *testing.T) {
 
 	h.reconcile() // records the actor
 	h.reconcile()
-	create := h.node("create")
-	assert.Equal(t, wfv1.NodeError, create.Phase)
-	assert.Contains(t, create.Message, "does not serve actors")
-	assert.Equal(t, types.UID("old-agent"), h.agentPod().UID, "the agent pod is kept")
+	h.replaceAgentPod("create", old.Name)
+	assert.Equal(t, wfv1.NodeSucceeded, h.runStep("create").Phase)
+	assert.True(t, agentServesActors(h.agentPod()))
 }
 
 // An agent pod that failed while an actor task was out is replaced by one

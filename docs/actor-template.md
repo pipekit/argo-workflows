@@ -675,8 +675,9 @@ Ordering, retries and forks:
 * `argo retry` and `argo resubmit --memoized` refuse to run a step with `key` or `forkFrom` again.
   As `argo retry` always runs the exit handler again, it also refuses a workflow whose exit handler ran such a step.
   `argo resubmit --memoized` also refuses to keep a step whose key another step may still use or fork from.
-* If an HTTP or plugin step runs first, a later actor step fails when its template is reached only through a `templateRef` in a hook, or through a `templateRef` that contains a variable such as `{{item}}`.
-  For a hook, make it run a template of the workflow itself, with a step that has the `templateRef`.
+* If an HTTP or plugin step runs first, and the workflow reaches actor templates only through a `templateRef` in a hook, or through a `templateRef` that contains a variable such as `{{item}}`, the first actor step replaces the argo-agent pod with one that serves actors.
+  It stays `Pending` until no HTTP or plugin step is running and the new pod is ready, so it must not be what such a step waits for.
+  For a hook, you avoid the wait if it runs a template of the workflow itself, with a step that has the `templateRef`.
 * Every actor is deleted when the workflow completes, unless `actorGC` is `Retain`.
 
 Released actors (`actorGC` `Retain`):

@@ -89,12 +89,21 @@ spec:
 // endHTTPStep gives the HTTP step the result argo-agent reports.
 func (h *actorHarness) endHTTPStep() {
 	h.t.Helper()
+	h.endTaskSetNode("http")
+}
+
+// endTaskSetNode gives the HTTP node of display name name the result
+// argo-agent reports.
+func (h *actorHarness) endTaskSetNode(name string) {
+	h.t.Helper()
 	ts := h.taskSet()
-	ts.Status.Nodes = map[string]wfv1.NodeResult{h.node("http").ID: {Phase: wfv1.NodeSucceeded}}
+	id := h.node(name).ID
+	ts.Status.Nodes = map[string]wfv1.NodeResult{id: {Phase: wfv1.NodeSucceeded}}
 	updated, err := h.controller.wfclientset.ArgoprojV1alpha1().WorkflowTaskSets(ts.Namespace).Update(h.ctx(), ts, metav1.UpdateOptions{})
 	require.NoError(h.t, err)
 	waitForInformer(h.ctx(), h.controller.wfTaskSetInformer.Informer(), updated, func(obj any) bool {
-		return len(obj.(*wfv1.WorkflowTaskSet).Status.Nodes) > 0
+		_, ok := obj.(*wfv1.WorkflowTaskSet).Status.Nodes[id]
+		return ok
 	})
 }
 
@@ -192,8 +201,9 @@ func TestActorStepAfterHTTPStep(t *testing.T) {
 	}
 }
 
-// Validation does not resolve a hook's templateRef, so docs/actor-template.md
-// has a hook run a local template whose step has the templateRef instead.
+// Validation does not resolve a hook's templateRef, but does one in a step of a
+// local template the hook runs, so argo-agent serves actors from creation, as
+// docs/actor-template.md says.
 func TestActorHookThroughLocalTemplate(t *testing.T) {
 	for name, tc := range map[string]struct{ steps, spec string }{
 		"StepHook":     {"        hooks: {exit: {template: through-reference}}", ""},
@@ -212,6 +222,117 @@ func TestActorHookThroughLocalTemplate(t *testing.T) {
 			h.endHTTPStep()
 			node := h.runStep("hooked")
 			assert.Equal(t, wfv1.NodeSucceeded, node.Phase, node.Message)
+		})
+	}
+}
+
+// argo-agent is replaced by one that serves actors when a step needs an actor
+// template that validation did not find, as a hook's templateRef names it, or a
+// templateRef with a variable, so the HTTP step's argo-agent does not serve
+// actors.
+func TestActorStepReplacesAgentPod(t *testing.T) {
+	const ref = "templateRef: {name: shared, template: actor}"
+	for name, tc := range map[string]struct{ steps, spec, node string }{
+		"StepExitHook": {"        hooks: {exit: {" + ref + "}}", "", "http.onExit"},
+		"StepHook":     {`        hooks: {done: {expression: 'steps["http"].status == "Succeeded"', ` + ref + "}}", "", "http.hooks.done"},
+		"WorkflowHook": {"", "  hooks: {exit: {" + ref + "}}", "actors.onExit"},
+		"Variable":     {"    - - name: later\n        templateRef: {name: \"{{item}}\", template: actor}\n        withItems: [shared]", "", "later(0:shared)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHTTPThenHarness(t, tc.steps, tc.spec, "")
+			h.reconcile()
+			old := h.agentPod()
+			require.False(t, agentServesActors(old))
+			h.endHTTPStep()
+			h.replaceAgentPod(tc.node, old.Name)
+			node := h.runStep(tc.node)
+			assert.Equal(t, wfv1.NodeSucceeded, node.Phase, node.Message)
+			assert.True(t, agentServesActors(h.agentPod()))
+		})
+	}
+}
+
+// replaceAgentPod reconciles until argo-agent, the pod name, is queued for
+// deletion, as the actor node of display name actorNode waits for another, and
+// deletes it.
+func (h *actorHarness) replaceAgentPod(actorNode, name string) {
+	h.t.Helper()
+	for range 4 {
+		h.reconcile()
+	}
+	node := h.node(actorNode)
+	require.Equal(h.t, wfv1.NodePending, node.Phase, node.Message)
+	require.True(h.t, h.agentPodReplaced(), node.Message)
+	require.True(h.t, h.controller.PodController.TestingProcessNextItem(h.ctx()))
+	waitForPodGone(h.ctx(), h.t, h.woc, name)
+}
+
+// agentPodReplaced reports whether argo-agent is queued for deletion so that
+// another is created.
+func (h *actorHarness) agentPodReplaced() bool {
+	h.t.Helper()
+	pod := h.agentPod()
+	return h.controller.PodController.TestingCleanupQueued(pod.Namespace + "/" + pod.Name + "/deletePodByUID/" + string(pod.UID))
+}
+
+// argo-agent is not replaced while an HTTP step runs, which would run its
+// request again: the actor step waits.
+func TestAgentPodKeptWhileHTTPStepRuns(t *testing.T) {
+	h := newHTTPThenHarness(t, `    - - name: later
+        templateRef: {name: "{{item}}", template: actor}
+        withItems: [shared]
+      - name: slow
+        template: http`, "", "")
+	h.reconcile()
+	old := h.agentPod()
+	h.endHTTPStep()
+	for range 4 {
+		h.reconcile()
+	}
+	later := h.node("later(0:shared)")
+	assert.Equal(t, wfv1.NodePending, later.Phase, later.Message)
+	assert.Contains(t, later.Message, "no HTTP or plugin step is running")
+	assert.False(t, h.agentPodReplaced())
+
+	h.endTaskSetNode("slow")
+	h.replaceAgentPod("later(0:shared)", old.Name)
+	assert.Equal(t, wfv1.NodeSucceeded, h.runStep("later(0:shared)").Phase)
+}
+
+// A workflow that only might run an actor step keeps the argo-agent its HTTP
+// step created: one that serves actors needs the namespace's trust bundle.
+func TestAgentPodOfHTTPWorkflowWithVariableRef(t *testing.T) {
+	h := newHTTPThenHarness(t, `    - - name: later
+        templateRef: {name: "{{item}}", template: pod}
+        withItems: [shared]`, "", "")
+	h.reconcile()
+	h.endHTTPStep()
+	for range 4 {
+		h.reconcile()
+	}
+	require.NotNil(t, h.node("later(0:shared)"))
+	assert.False(t, agentServesActors(h.agentPod()))
+	assert.False(t, h.agentPodReplaced())
+}
+
+// A step that waits for a lock has no task, so it doesn't keep argo-agent: the
+// actor step that waits for another argo-agent may hold the lock.
+func TestAgentTaskRunning(t *testing.T) {
+	waiting := &wfv1.NodeSynchronizationStatus{Waiting: "default/Mutex/m"}
+	for name, tc := range map[string]struct {
+		node wfv1.NodeStatus
+		want bool
+	}{
+		"HTTP":        {wfv1.NodeStatus{Type: wfv1.NodeTypeHTTP, Phase: wfv1.NodePending}, true},
+		"Plugin":      {wfv1.NodeStatus{Type: wfv1.NodeTypePlugin, Phase: wfv1.NodeRunning}, true},
+		"EndedHTTP":   {wfv1.NodeStatus{Type: wfv1.NodeTypeHTTP, Phase: wfv1.NodeFailed}, false},
+		"WaitingHTTP": {wfv1.NodeStatus{Type: wfv1.NodeTypeHTTP, Phase: wfv1.NodePending, SynchronizationStatus: waiting}, false},
+		"Actor":       {wfv1.NodeStatus{Type: wfv1.NodeTypeActor, Phase: wfv1.NodePending}, false},
+		"Pod":         {wfv1.NodeStatus{Type: wfv1.NodeTypePod, Phase: wfv1.NodeRunning}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			woc := &wfOperationCtx{wf: &wfv1.Workflow{Status: wfv1.WorkflowStatus{Nodes: wfv1.Nodes{"n": tc.node}}}}
+			assert.Equal(t, tc.want, woc.agentTaskRunning())
 		})
 	}
 }
