@@ -1348,18 +1348,20 @@ func (woc *wfOperationCtx) actorSettling(rec *wfv1.ActorStatus, node *wfv1.NodeS
 
 // actorGraceLeft is how long the actor of the ended node stays busy, if its
 // task was interrupted: until the executor reports, or until the backstop,
-// the grace period plus backstopSlack from when the node ended, if its task
-// was handed out. It is 0 otherwise. A task whose result is cached was handed
-// out though the node doesn't say so: an ended node records no result.
-// A node that waits for a result though neither says so is one whose task may
-// be out (interruptActorNode).
+// the grace period plus backstopSlack from when the node ended. It is 0
+// otherwise. A node whose task was out, or may have been, when it was
+// interrupted waits for the result (interruptActorNode). One that doesn't wait
+// may have a cached result that isn't complete: argo-agent handed the task out
+// as the node ended. With no result either, nothing is left to stop: the task
+// was never handed out, or the workflow has completed, which deletes the
+// results once no node waits for one.
 func (woc *wfOperationCtx) actorGraceLeft(node *wfv1.NodeStatus) time.Duration {
 	if node.ActorTask == nil || node.FinishedAt.IsZero() {
 		return 0
 	}
 	result := woc.cachedActorResult(node)
 	waiting := node.TaskResultSynced != nil && !*node.TaskResultSynced
-	if result == nil && !actorTaskHandedOut(node) && !waiting {
+	if result == nil && !waiting {
 		return 0
 	}
 	if result != nil && outputsFinalized(result) && result.Phase.Fulfilled(nil) {

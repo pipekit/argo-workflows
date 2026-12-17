@@ -110,6 +110,26 @@ func TestActorGCOnWorkflowCompletionDeletes(t *testing.T) {
 	}
 }
 
+// A completed workflow deletes its task results. Steps that ended with their
+// own result have nothing left to stop, so their actors are deleted at once,
+// not after the grace period of an interrupted step.
+func TestActorCleanupWithoutTaskResults(t *testing.T) {
+	h := newActorHarness(t, keyedSteps, func(_ *fake.Runtime, s *ActorSettings) { s.gracePeriod = time.Hour })
+	h.runStep("create")
+	h.endLastStep()
+	require.Equal(t, wfv1.WorkflowSucceeded, h.stored().Status.Phase)
+	require.NotEmpty(t, h.node("join").ActorTask.TaskResultUID, "the node says its task was handed out")
+	// The test's informer follows no deletes.
+	results := h.controller.taskResultInformer.GetStore()
+	for _, result := range results.List() {
+		require.NoError(t, results.Delete(result))
+	}
+	h.reconcile()
+	h.reconcile()
+	assert.Empty(t, h.rt.Actors("default"))
+	assert.NotContains(t, h.stored().Finalizers, common.FinalizerActors)
+}
+
 // Under actorGC Retain, a crashed keyed actor cannot be suspended, and is
 // released as it is, with state Crashed.
 func TestActorGCRetainCrashedActor(t *testing.T) {
