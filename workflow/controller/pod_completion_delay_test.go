@@ -266,7 +266,7 @@ func TestTaskResultCompletionDelay(t *testing.T) {
 				result := func(label string) *wfv1.WorkflowTaskResult {
 					r := podCompletionTaskResult(label)
 					if tt.actor {
-						r.Annotations = map[string]string{annotationActorTask: "{}"}
+						r.Annotations = map[string]string{common.AnnotationKeyActorTask: "{}"}
 					}
 					return r
 				}

@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 
-	"github.com/argoproj/argo-workflows/v4/pkg/apis/workflow"
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	"github.com/argoproj/argo-workflows/v4/pkg/client/clientset/versioned"
 	informerutil "github.com/argoproj/argo-workflows/v4/util/informer"
@@ -155,19 +154,14 @@ func completed(result *wfv1.WorkflowTaskResult) bool {
 	return result != nil && result.Labels[common.LabelKeyReportOutputsCompleted] == "true"
 }
 
-// annotationHandedOut is, on a task's result, the handedOut record of who
-// argo-agent handed the task to. Only argo-agent writes it or reads what it
-// holds; the workflow controller tells an actor step's result by its presence
-// (annotationActorTask), so every result has it.
-const annotationHandedOut = workflow.WorkflowFullName + "/actor-task"
-
 // maxHandedOutBytes bounds the record: the API server takes at most 256 KiB
 // of annotations on an object.
 const maxHandedOutBytes = 128 << 10
 
 // handedOut is what argo-agent needs to take a task's final result once the
-// controller has taken the task out of the task set: the actor it was handed
-// to, and what its result's outputs are checked against (restore).
+// controller has taken the task out of the task set, kept in the result's
+// common.AnnotationKeyActorTask annotation: the actor it was handed to, and
+// what its result's outputs are checked against (restore).
 type handedOut struct {
 	// ActorTask has only its actor's name and scope.
 	ActorTask wfv1.ActorTask `json:"actorTask"`
@@ -194,7 +188,7 @@ func recordHandedOut(result *wfv1.WorkflowTaskResult, at wfv1.ActorTask, tmpl wf
 			return err
 		}
 	}
-	metav1.SetMetaDataAnnotation(&result.ObjectMeta, annotationHandedOut, string(data))
+	metav1.SetMetaDataAnnotation(&result.ObjectMeta, common.AnnotationKeyActorTask, string(data))
 	return nil
 }
 
@@ -202,7 +196,7 @@ func recordHandedOut(result *wfv1.WorkflowTaskResult, at wfv1.ActorTask, tmpl wf
 // has one.
 func handedOutTo(result *wfv1.WorkflowTaskResult) (handedOut, bool) {
 	var record handedOut
-	err := json.Unmarshal([]byte(result.Annotations[annotationHandedOut]), &record)
+	err := json.Unmarshal([]byte(result.Annotations[common.AnnotationKeyActorTask]), &record)
 	return record, err == nil
 }
 
@@ -217,14 +211,14 @@ func (s *store) createResult(ctx context.Context, result *wfv1.WorkflowTaskResul
 		return created, err
 	}
 	live, err := results.Get(ctx, result.Name, metav1.GetOptions{})
-	record := result.Annotations[annotationHandedOut]
-	if err != nil || completed(live) || live.Annotations[annotationHandedOut] == record {
+	record := result.Annotations[common.AnnotationKeyActorTask]
+	if err != nil || completed(live) || live.Annotations[common.AnnotationKeyActorTask] == record {
 		return live, err
 	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		// A result replaced since it was read is refused.
 		"uid":         live.UID,
-		"annotations": map[string]string{annotationHandedOut: record},
+		"annotations": map[string]string{common.AnnotationKeyActorTask: record},
 	}})
 	if err != nil {
 		return nil, err

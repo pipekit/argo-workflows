@@ -157,6 +157,12 @@ const (
 	// its steps create run on. The template's wins over the workflow's.
 	AnnotationKeyActorPool = workflow.WorkflowFullName + "/actor-pool"
 
+	// AnnotationKeyActorTask is on every task result argo-agent creates for an
+	// actor step: its record of who it handed the task to. Only argo-agent
+	// writes it or reads what it holds. The workflow controller tells an actor
+	// step's result from a pod's by its presence.
+	AnnotationKeyActorTask = workflow.WorkflowFullName + "/actor-task"
+
 	// LabelKeyCronWorkflowCompleted is a label applied to the cron workflow when the configured stopping condition is achieved
 	LabelKeyCronWorkflowCompleted = workflow.CronWorkflowFullName + "/completed"
 

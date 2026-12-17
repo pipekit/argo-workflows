@@ -12,7 +12,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/selection"
 
-	"github.com/argoproj/argo-workflows/v4/pkg/apis/workflow"
 	wfv1 "github.com/argoproj/argo-workflows/v4/pkg/apis/workflow/v1alpha1"
 	wfextvv1alpha1 "github.com/argoproj/argo-workflows/v4/pkg/client/informers/externalversions/workflow/v1alpha1"
 	envutil "github.com/argoproj/argo-workflows/v4/util/env"
@@ -140,17 +139,11 @@ func (wfc *WorkflowController) nodePodFinished(result *wfv1.WorkflowTaskResult) 
 	return false
 }
 
-// annotationActorTask is on every task result argo-agent creates for an actor
-// step: its record of who the task was handed to (annotationHandedOut in
-// workflow/executor/actoragent). It tells such a result from a pod's without
-// the workflow's nodes, which the informer's copy lacks when they are
-// compressed or offloaded. A result an older argo-agent created may lack it,
-// and gets the normal delay.
-const annotationActorTask = workflow.WorkflowFullName + "/actor-task"
-
-// isActorResult reports whether the result is an actor step's.
+// isActorResult reports whether the result is an actor step's. It looks at the
+// result only, as the informer's copy of the workflow lacks the nodes when they
+// are compressed or offloaded.
 func isActorResult(result *wfv1.WorkflowTaskResult) bool {
-	_, ok := result.Annotations[annotationActorTask]
+	_, ok := result.Annotations[common.AnnotationKeyActorTask]
 	return ok
 }
 
